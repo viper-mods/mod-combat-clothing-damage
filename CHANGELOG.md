@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0-beta.2
+
+- Fixed bullet / gunfire hits being misclassified as blunt / fist damage:
+  - Added epoch-independent `Ped::last_fired_ms()` gunshot tracking across all nearby peds (up to 120 m) and active `TaskKind::SHOOT` detection so gunfire is reliably classified as `Firearm` even when NPCs use weapons outside the player inventory catalog or when pedestrians stand nearby.
+  - Added `IS_PED_ARMED(ped, 4)` (RAGE9 firearm bitmask) and direct `CWeaponInfo` weapon-group hash fallback so every pistol, revolver, SMG, rifle, shotgun, sniper, MG, and stun gun is recognized.
+  - Prioritized active gunfire over passive nearby pedestrians while preserving accurate `BladedMelee`, `ExplosionFire`, and `BluntMelee` detection during close-quarters fights.
+
 ## v0.1.0-beta.1
 
 - Initial beta release of Combat Clothing Damage for Jason, Lucia, and optional nearby NPCs.

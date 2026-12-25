@@ -22,12 +22,13 @@ use core::cell::RefCell;
 use viper::appearance::{Item, Outfit};
 use viper::audio;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{EntityKind, Flow, Game, Mod, Ped, Result};
+use viper::{EntityKind, Flow, Game, Mod, Ped, Result, TaskKind};
 
 use crate::catalog::ClothingIndex;
 use crate::config::{
-    apply_hit_stage, classify_hit, effective_chance_pct, select_target_piece, Config,
-    CooldownGate, DamageCategory, HitOutcome, PriorityPreset, Rng, WornPiece,
+    apply_hit_stage, classify_hit_multi, classify_weapon_group, classify_weapon_group_hash,
+    effective_chance_pct, select_target_piece, AttackerObservation, Config, CooldownGate,
+    DamageCategory, HitOutcome, PriorityPreset, Rng, WornPiece,
 };
 
 /// Verified GTA VI frontend audio set and sound hashes (zero external audio files).
@@ -36,6 +37,7 @@ const SOUND_DAMAGE: u32 = 0x2290_93E8;
 const SOUND_REMOVE: u32 = 0x9437_2832;
 
 const POLL_MS: u64 = 150;
+const RECENT_SHOT_WINDOW_MS: u64 = 2000;
 const MAX_TRACKED_NPCS: usize = 24;
 const PAGE_MAIN: u32 = 1;
 const PAGE_CHANCES: u32 = 2;
@@ -87,6 +89,8 @@ struct State {
     weapons: BTreeMap<u32, (String, String)>,
     weapons_loaded: bool,
     tracked: BTreeMap<PedKey, PedTrack>,
+    /// Per-ped `(last_fired_ms, observed_at_now_ms)` for epoch-independent gunshot detection.
+    shot_tracker: BTreeMap<PedKey, (u32, u64)>,
     rng: Rng,
     restoring: bool,
 }
@@ -99,6 +103,7 @@ impl State {
             weapons: BTreeMap::new(),
             weapons_loaded: false,
             tracked: BTreeMap::new(),
+            shot_tracker: BTreeMap::new(),
             rng: Rng::new(0xC0BA_7C10_7419_DA3A),
             restoring: false,
         }
@@ -166,6 +171,9 @@ impl State {
             .filter_map(|e| e.as_ped())
             .collect();
 
+        // Update gunshot timestamps for all live peds before evaluating hits.
+        self.update_shot_tracker(&all_peds, now);
+
         if self.cfg.affect_player {
             self.process_ped(g, &player_ped, player_key, true, now, &all_peds);
         }
@@ -191,6 +199,66 @@ impl State {
 
         self.tracked
             .retain(|&k, t| k == player_key || now.saturating_sub(t.last_seen_ms) < 15_000);
+        self.shot_tracker
+            .retain(|_, &mut (_, seen)| now.saturating_sub(seen) < 15_000);
+    }
+
+    fn update_shot_tracker(&mut self, all_peds: &[Ped<'_>], now: u64) {
+        for ped in all_peds {
+            let Ok(ts) = ped.last_fired_ms() else {
+                continue;
+            };
+            if ts == 0 {
+                continue;
+            }
+            let key = PedKey::of(ped);
+            match self.shot_tracker.get_mut(&key) {
+                Some((prev_ts, seen_at)) => {
+                    if *prev_ts != ts {
+                        *prev_ts = ts;
+                        *seen_at = now;
+                    }
+                }
+                None => {
+                    // First time seeing this ped: treat as recent only if ts is close to now_ms
+                    // (handles freshly-spawned shooters that fired immediately).
+                    let fresh = (now as u32).wrapping_sub(ts) <= RECENT_SHOT_WINDOW_MS as u32;
+                    let seen_at = if fresh {
+                        now
+                    } else {
+                        now.saturating_sub(RECENT_SHOT_WINDOW_MS + 1)
+                    };
+                    self.shot_tracker.insert(key, (ts, seen_at));
+                }
+            }
+        }
+    }
+
+    fn ped_fired_recently(&self, key: PedKey, now: u64) -> bool {
+        self.shot_tracker
+            .get(&key)
+            .is_some_and(|&(_, seen_at)| now.saturating_sub(seen_at) <= RECENT_SHOT_WINDOW_MS)
+    }
+
+    fn weapon_category_of(&self, weapon_hash: u32) -> Option<DamageCategory> {
+        if let Some((grp, name)) = self.weapons.get(&weapon_hash) {
+            if !grp.is_empty() {
+                return Some(classify_weapon_group(grp, name));
+            }
+            let by_name = classify_weapon_group("", name);
+            if by_name != DamageCategory::BluntMelee {
+                return Some(by_name);
+            }
+        }
+        #[cfg(not(test))]
+        {
+            if let Some(group_hash) = lookup_weapon_group_hash(weapon_hash) {
+                if let Some(cat) = classify_weapon_group_hash(group_hash) {
+                    return Some(cat);
+                }
+            }
+        }
+        None
     }
 
     fn process_ped(
@@ -236,7 +304,7 @@ impl State {
             return;
         }
 
-        let category = self.detect_damage_category(g, ped, key, delta, all_peds);
+        let category = self.detect_damage_category(g, ped, key, delta, now, all_peds);
         let chance = effective_chance_pct(&self.cfg, category, delta);
         if !self.rng.roll_pct(chance) {
             return;
@@ -314,6 +382,7 @@ impl State {
         victim: &Ped<'_>,
         victim_key: PedKey,
         delta: f32,
+        now: u64,
         all_peds: &[Ped<'_>],
     ) -> DamageCategory {
         let on_fire = victim.entity().is_on_fire().unwrap_or(false);
@@ -322,40 +391,56 @@ impl State {
             .and_then(|p| g.fire_count_in_range(p, 4.5).ok())
             .is_some_and(|c| c > 0);
 
-        let mut best_attacker: Option<(f32, &str, &str)> = None;
+        let mut attackers: Vec<AttackerObservation> = Vec::new();
         if let Some(vpos) = pos {
             for other in all_peds {
-                if PedKey::of(other) == victim_key {
+                let okey = PedKey::of(other);
+                if okey == victim_key {
                     continue;
                 }
                 let Ok(opos) = other.position() else {
                     continue;
                 };
                 let d = opos.distance(vpos);
-                if d > 45.0 {
+                if d > 120.0 {
                     continue;
                 }
-                if let Ok(Some(w)) = other.weapon_in_hand() {
-                    if let Some((grp, name)) = self.weapons.get(&w.hash()) {
-                        let better = match best_attacker {
-                            None => true,
-                            Some((bd, _, _)) => d < bd,
-                        };
-                        if better {
-                            best_attacker = Some((d, grp.as_str(), name.as_str()));
-                        }
-                    }
+
+                let fired_recently = self.ped_fired_recently(okey, now);
+                let is_shooting = other
+                    .task_of(TaskKind::SHOOT)
+                    .is_ok_and(|t| t.status(g).is_active());
+                let is_fighting = d <= 6.0
+                    && other
+                        .task_of(TaskKind::FIGHT)
+                        .is_ok_and(|t| t.status(g).is_active());
+                let armed_firearm = ped_is_armed_firearm(other);
+                let weapon_category = other
+                    .weapon_in_hand()
+                    .ok()
+                    .flatten()
+                    .and_then(|w| self.weapon_category_of(w.hash()));
+
+                if fired_recently
+                    || is_shooting
+                    || is_fighting
+                    || armed_firearm
+                    || weapon_category.is_some()
+                    || d <= 4.5
+                {
+                    attackers.push(AttackerObservation {
+                        distance_m: d,
+                        fired_recently,
+                        is_shooting,
+                        is_fighting,
+                        armed_firearm,
+                        weapon_category,
+                    });
                 }
             }
         }
 
-        classify_hit(
-            on_fire,
-            nearby_fire,
-            delta,
-            best_attacker.map(|(_, g, n)| (g, n)),
-            best_attacker.map(|(d, _, _)| d),
-        )
+        classify_hit_multi(on_fire, nearby_fire, delta, &attackers)
     }
 
     fn restore_player_outfit(state: &Rc<RefCell<State>>, g: &Game<'_>) -> Result<()> {
@@ -652,7 +737,53 @@ fn register(m: &mut Mod) {
     m.on_unload(move |_g| {
         if let Ok(mut s) = st_unload.try_borrow_mut() {
             s.tracked.clear();
+            s.shot_tracker.clear();
         }
         Ok(())
     });
+}
+
+/// Checks `IS_PED_ARMED(ped, 4)` (RAGE9 firearm bitmask: guns/projectiles only, excludes melee).
+#[cfg(not(test))]
+fn ped_is_armed_firearm(ped: &Ped<'_>) -> bool {
+    let Ok(h) = ped.entity().handle() else {
+        return false;
+    };
+    let mut a = viper_rt::command::Args::new();
+    a.handle(h).u32(4);
+    // SAFETY: `IS_PED_ARMED(Handle, u32 kinds) -> bool`; 4 = firearms only.
+    unsafe { viper_rt::command::call(&viper_rt::layout::game::IS_PED_ARMED, &a, 1) }.bool()
+}
+
+#[cfg(test)]
+fn ped_is_armed_firearm(_ped: &Ped<'_>) -> bool {
+    false
+}
+
+/// Direct `CWeaponInfo` weapon-group hash lookup for weapons not listed in `Game::weapons()`.
+#[cfg(not(test))]
+fn lookup_weapon_group_hash(weapon_hash: u32) -> Option<u32> {
+    use viper_rt::engine::rd;
+    use viper_rt::layout::game as g;
+    use viper_rt::link::game_addr;
+
+    if weapon_hash == 0 {
+        return None;
+    }
+    // SAFETY: `WEAPON_INFO_FIND` is a verified read-only lookup in `viper-layout`.
+    let info = unsafe {
+        let find: extern "C" fn(u32) -> usize =
+            core::mem::transmute(game_addr(g::WEAPON_INFO_FIND.rva));
+        find(weapon_hash)
+    };
+    if info == 0 {
+        return None;
+    }
+    // SAFETY: `info` is a live `CWeaponInfo*` returned by `WeaponInfo_FindByHash`.
+    let data = unsafe { rd::<usize>(info + g::WEAPON_INFO_DATA) };
+    if data == 0 {
+        return None;
+    }
+    let group = unsafe { rd::<u32>(data + g::WEAPON_DATA_GROUP) };
+    (group != 0).then_some(group)
 }

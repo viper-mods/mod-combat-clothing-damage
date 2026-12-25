@@ -372,36 +372,128 @@ pub fn is_bladed_weapon_name(lower_name: &str) -> bool {
     BLADES.iter().any(|k| lower_name.contains(k))
 }
 
-/// Classifies a hit given environmental & nearby-attacker context.
-pub fn classify_hit(
+/// Classifies a RAGE9 `CWeaponInfo` weapon group hash directly.
+/// Used as a fallback when an NPC's weapon hash is not in the player inventory catalog.
+pub const fn classify_weapon_group_hash(group_hash: u32) -> Option<DamageCategory> {
+    match group_hash {
+        // Machine gun, Pistol, Revolver, Rifle, Shotgun, SMG, Sniper, Stun gun
+        0x451B_04BC
+        | 0x18D5_FA97
+        | 0xBE5B_8969
+        | 0x39D5_C192
+        | 0x3343_1399
+        | 0xC6E9_A5C5
+        | 0xB7BB_D827
+        | 0x2926_8262 => Some(DamageCategory::Firearm),
+        // Thrown, Heavy (explosives / launchers)
+        0x5C4C_5883 | 0xA27A_4F9F => Some(DamageCategory::ExplosionFire),
+        // Melee
+        0xD493_21D4 => Some(DamageCategory::BluntMelee),
+        _ => None,
+    }
+}
+
+/// Snapshot of a single nearby ped's combat/weapon state relative to a damaged victim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttackerObservation {
+    pub distance_m: f32,
+    /// True if this ped's `last_fired_ms` ticked within the recent gunshot window.
+    pub fired_recently: bool,
+    /// True if this ped is actively running `TaskKind::SHOOT`.
+    pub is_shooting: bool,
+    /// True if this ped is actively running `TaskKind::FIGHT`.
+    pub is_fighting: bool,
+    /// True if `IS_PED_ARMED(ped, 4)` (firearm bitmask) is set.
+    pub armed_firearm: bool,
+    /// Classified weapon category from catalog or `CWeaponInfo`, if known.
+    pub weapon_category: Option<DamageCategory>,
+}
+
+/// Multi-signal damage classifier following GTA V / RAGE9 combat priority:
+/// 1. Fire / active fire near victim -> `ExplosionFire`
+/// 2. Active shooter (`fired_recently` or `is_shooting`) within 120m -> `ExplosionFire` if heavy/thrown, else `Firearm`
+/// 3. Active close-quarters fighter (`is_fighting` within 4.5m) -> `BladedMelee` or `BluntMelee`
+/// 4. Close-quarters bladed attacker (`<= 4.5m`) -> `BladedMelee`
+/// 5. Ranged firearm-armed ped (`<= 100m`, `armed_firearm` or `Firearm` weapon) -> `Firearm`
+/// 6. Fallback: massive burst (`>= 65 HP`) -> `ExplosionFire`, else `BluntMelee`.
+pub fn classify_hit_multi(
     on_fire: bool,
     nearby_fire: bool,
     damage_hp: f32,
-    attacker_weapon: Option<(&str, &str)>,
-    attacker_distance_m: Option<f32>,
+    attackers: &[AttackerObservation],
 ) -> DamageCategory {
     if on_fire || nearby_fire {
         return DamageCategory::ExplosionFire;
     }
-    if let Some((group, name)) = attacker_weapon {
-        let cat = classify_weapon_group(group, name);
-        match cat {
-            DamageCategory::ExplosionFire => return DamageCategory::ExplosionFire,
-            DamageCategory::Firearm => return DamageCategory::Firearm,
-            DamageCategory::BladedMelee if attacker_distance_m.unwrap_or(99.0) <= 4.5 => {
-                return DamageCategory::BladedMelee;
+
+    // 1. Active gunfire / launcher fire takes top priority over passive nearby peds.
+    let mut best_shooter: Option<&AttackerObservation> = None;
+    for a in attackers {
+        if a.distance_m <= 120.0 && (a.fired_recently || a.is_shooting) {
+            let better = match best_shooter {
+                None => true,
+                Some(b) => {
+                    // Prefer confirmed recent gunshot over shooting task alone, then closer distance.
+                    (a.fired_recently && !b.fired_recently)
+                        || (a.fired_recently == b.fired_recently && a.distance_m < b.distance_m)
+                }
+            };
+            if better {
+                best_shooter = Some(a);
             }
-            DamageCategory::BluntMelee if attacker_distance_m.unwrap_or(99.0) <= 4.5 => {
-                return DamageCategory::BluntMelee;
-            }
-            _ => {}
         }
     }
-    if damage_hp >= 55.0 {
-        DamageCategory::ExplosionFire
-    } else {
-        DamageCategory::BluntMelee
+    if let Some(shooter) = best_shooter {
+        return match shooter.weapon_category {
+            Some(DamageCategory::ExplosionFire) => DamageCategory::ExplosionFire,
+            _ => DamageCategory::Firearm,
+        };
     }
+
+    // 2. Active close-quarters melee fight (within 4.5m).
+    let mut close_fighter: Option<&AttackerObservation> = None;
+    for a in attackers {
+        if a.distance_m <= 4.5 && a.is_fighting {
+            if close_fighter.map_or(true, |b| a.distance_m < b.distance_m) {
+                close_fighter = Some(a);
+            }
+        }
+    }
+    if let Some(fighter) = close_fighter {
+        return match fighter.weapon_category {
+            Some(DamageCategory::BladedMelee) => DamageCategory::BladedMelee,
+            Some(DamageCategory::Firearm) => DamageCategory::Firearm,
+            _ => DamageCategory::BluntMelee,
+        };
+    }
+
+    // 3. Close-range bladed weapon holder (within 4.5m).
+    if attackers
+        .iter()
+        .any(|a| a.distance_m <= 4.5 && a.weapon_category == Some(DamageCategory::BladedMelee))
+    {
+        return DamageCategory::BladedMelee;
+    }
+
+    // 4. Any firearm-armed ped in combat range (within 100m) — e.g. shooter whose
+    //    `last_fired_ms` wasn't caught on the exact poll tick or sniper/drive-by.
+    if attackers.iter().any(|a| {
+        a.distance_m <= 100.0
+            && (a.armed_firearm || a.weapon_category == Some(DamageCategory::Firearm))
+    }) {
+        return DamageCategory::Firearm;
+    }
+
+    // 5. Heavy/thrown attacker in range or massive single-tick burst.
+    if damage_hp >= 65.0
+        || attackers
+            .iter()
+            .any(|a| a.distance_m <= 60.0 && a.weapon_category == Some(DamageCategory::ExplosionFire))
+    {
+        return DamageCategory::ExplosionFire;
+    }
+
+    DamageCategory::BluntMelee
 }
 
 /// A worn removable clothing piece with its item hash and classified slot.
@@ -600,20 +692,94 @@ mod tests {
         assert_eq!(classify_weapon_group("Heavy", "RPG"), DamageCategory::ExplosionFire);
         assert_eq!(classify_weapon_group("Thrown", "Molotov"), DamageCategory::ExplosionFire);
 
-        assert_eq!(classify_hit(true, false, 5.0, None, None), DamageCategory::ExplosionFire);
-        assert_eq!(classify_hit(false, true, 5.0, None, None), DamageCategory::ExplosionFire);
+        assert_eq!(classify_hit_multi(true, false, 5.0, &[]), DamageCategory::ExplosionFire);
+        assert_eq!(classify_hit_multi(false, true, 5.0, &[]), DamageCategory::ExplosionFire);
+
+        // Active shooter at 60m beats a passive unarmed pedestrian standing 1.5m away.
+        let bystander = AttackerObservation {
+            distance_m: 1.5,
+            fired_recently: false,
+            is_shooting: false,
+            is_fighting: false,
+            armed_firearm: false,
+            weapon_category: None,
+        };
+        let npc_shooter_unknown_hash = AttackerObservation {
+            distance_m: 60.0,
+            fired_recently: true,
+            is_shooting: false,
+            is_fighting: false,
+            armed_firearm: true,
+            weapon_category: None,
+        };
         assert_eq!(
-            classify_hit(false, false, 18.0, Some(("Melee", "Knife")), Some(2.0)),
-            DamageCategory::BladedMelee
-        );
-        assert_eq!(
-            classify_hit(false, false, 18.0, Some(("Pistol", "9mm")), Some(15.0)),
+            classify_hit_multi(false, false, 18.0, &[bystander, npc_shooter_unknown_hash]),
             DamageCategory::Firearm
         );
+
+        // Armed shooter whose exact shot tick wasn't caught still classifies as Firearm via IS_PED_ARMED(4).
+        let armed_cop = AttackerObservation {
+            distance_m: 30.0,
+            fired_recently: false,
+            is_shooting: false,
+            is_fighting: false,
+            armed_firearm: true,
+            weapon_category: None,
+        };
         assert_eq!(
-            classify_hit(false, false, 12.0, Some(("Melee", "Knife")), Some(20.0)),
+            classify_hit_multi(false, false, 15.0, &[bystander, armed_cop]),
+            DamageCategory::Firearm
+        );
+
+        // Active close-quarters fist fight classifies as BluntMelee even if an armed cop is 30m away not shooting.
+        let brawler = AttackerObservation {
+            distance_m: 1.8,
+            fired_recently: false,
+            is_shooting: false,
+            is_fighting: true,
+            armed_firearm: false,
+            weapon_category: Some(DamageCategory::BluntMelee),
+        };
+        assert_eq!(
+            classify_hit_multi(false, false, 12.0, &[brawler, armed_cop]),
             DamageCategory::BluntMelee
         );
+
+        // Close-quarters knife attack classifies as BladedMelee.
+        let knifer = AttackerObservation {
+            distance_m: 2.0,
+            fired_recently: false,
+            is_shooting: false,
+            is_fighting: true,
+            armed_firearm: false,
+            weapon_category: Some(DamageCategory::BladedMelee),
+        };
+        assert_eq!(
+            classify_hit_multi(false, false, 18.0, &[knifer]),
+            DamageCategory::BladedMelee
+        );
+
+        // Active RPG/launcher shooter classifies as ExplosionFire.
+        let rpg_shooter = AttackerObservation {
+            distance_m: 40.0,
+            fired_recently: true,
+            is_shooting: true,
+            is_fighting: false,
+            armed_firearm: true,
+            weapon_category: Some(DamageCategory::ExplosionFire),
+        };
+        assert_eq!(
+            classify_hit_multi(false, false, 45.0, &[rpg_shooter]),
+            DamageCategory::ExplosionFire
+        );
+
+        // Direct CWeaponInfo group hash fallback.
+        assert_eq!(classify_weapon_group_hash(0x18D5_FA97), Some(DamageCategory::Firearm)); // Pistol
+        assert_eq!(classify_weapon_group_hash(0x39D5_C192), Some(DamageCategory::Firearm)); // Rifle
+        assert_eq!(classify_weapon_group_hash(0x3343_1399), Some(DamageCategory::Firearm)); // Shotgun
+        assert_eq!(classify_weapon_group_hash(0xA27A_4F9F), Some(DamageCategory::ExplosionFire)); // Heavy
+        assert_eq!(classify_weapon_group_hash(0xD493_21D4), Some(DamageCategory::BluntMelee)); // Melee
+        assert_eq!(classify_weapon_group_hash(0xDEAD_BEEF), None);
     }
 
     #[test]
