@@ -286,6 +286,7 @@ pub struct Config {
     pub notify_damage: bool,
     pub notify_removal: bool,
     pub play_sfx: bool,
+    pub auto_restore_on_death_reload: bool,
 }
 
 impl Default for Config {
@@ -320,6 +321,7 @@ impl Default for Config {
             notify_damage: true,
             notify_removal: true,
             play_sfx: true,
+            auto_restore_on_death_reload: true,
         }
     }
 }
@@ -413,7 +415,8 @@ cooldown_ms = {}\n\
 min_damage_hp = {}\n\
 notify_damage = {}\n\
 notify_removal = {}\n\
-play_sfx = {}\n",
+play_sfx = {}\n\
+auto_restore_on_death_reload = {}\n",
             self.enabled,
             self.affect_player,
             self.affect_npcs,
@@ -443,6 +446,7 @@ play_sfx = {}\n",
             self.notify_damage,
             self.notify_removal,
             self.play_sfx,
+            self.auto_restore_on_death_reload,
         )
     }
 
@@ -503,6 +507,7 @@ play_sfx = {}\n",
                 "notify_damage" => if let Some(b) = parse_bool(val) { cfg.notify_damage = b; },
                 "notify_removal" => if let Some(b) = parse_bool(val) { cfg.notify_removal = b; },
                 "play_sfx" => if let Some(b) = parse_bool(val) { cfg.play_sfx = b; },
+                "auto_restore_on_death_reload" => if let Some(b) = parse_bool(val) { cfg.auto_restore_on_death_reload = b; },
                 _ => {}
             }
         }
@@ -830,6 +835,90 @@ impl CooldownGate {
     }
 }
 
+/// Settle delay after respawn/reload before applying the pristine outfit so the
+/// game finishes hospital fade-in / load transition without overwriting our restore.
+pub const RESPAWN_SETTLE_MS: u64 = 1500;
+/// Minimum tick gap (ms) treated as a loading screen / savegame reload pause.
+pub const RELOAD_GAP_MS: u64 = 4000;
+
+/// Action returned by [`AutoRestoreMachine::poll_ready`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreTrigger {
+    None,
+    /// Clear damage tracking only (e.g. model changed or no clothing was damaged).
+    ClearOnly,
+    /// Restore pristine outfit snapshot and clear damage tracking.
+    RestoreOutfit,
+}
+
+/// Deterministic state machine tracking player death/respawn and save-reload transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutoRestoreMachine {
+    saw_death: bool,
+    pending_at_ms: Option<u64>,
+    pending_apply_outfit: bool,
+}
+
+impl AutoRestoreMachine {
+    pub fn on_player_died(&mut self) {
+        self.saw_death = true;
+    }
+
+    /// Called on `GameEvent::PlayerSpawned` (after death, hospital respawn, save reload,
+    /// mission restart, or character switch).
+    pub fn on_player_spawned(
+        &mut self,
+        now_ms: u64,
+        enabled: bool,
+        had_damage: bool,
+        same_model: bool,
+    ) {
+        self.saw_death = false;
+        if !enabled {
+            return;
+        }
+        self.pending_at_ms = Some(now_ms.saturating_add(RESPAWN_SETTLE_MS));
+        self.pending_apply_outfit = had_damage && same_model;
+    }
+
+    /// Called when a large gap between poll ticks indicates a loading screen / savegame reload.
+    pub fn on_poll_gap(&mut self, gap_ms: u64, now_ms: u64, enabled: bool, had_damage: bool) {
+        if !enabled || gap_ms < RELOAD_GAP_MS {
+            return;
+        }
+        self.saw_death = false;
+        self.pending_at_ms = Some(now_ms.saturating_add(RESPAWN_SETTLE_MS));
+        self.pending_apply_outfit = had_damage;
+    }
+
+    /// Evaluates whether a scheduled auto-restore is ready to fire now.
+    pub fn poll_ready(&mut self, now_ms: u64, is_alive: bool, enabled: bool) -> RestoreTrigger {
+        if !enabled {
+            self.pending_at_ms = None;
+            self.pending_apply_outfit = false;
+            return RestoreTrigger::None;
+        }
+        let Some(at) = self.pending_at_ms else {
+            return RestoreTrigger::None;
+        };
+        if !is_alive || now_ms < at {
+            return RestoreTrigger::None;
+        }
+        self.pending_at_ms = None;
+        let apply = self.pending_apply_outfit;
+        self.pending_apply_outfit = false;
+        if apply {
+            RestoreTrigger::RestoreOutfit
+        } else {
+            RestoreTrigger::ClearOnly
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,10 +1126,41 @@ mod tests {
             notify_damage: false,
             notify_removal: true,
             play_sfx: false,
+            auto_restore_on_death_reload: false,
         };
         let toml = orig.to_toml();
         let parsed = Config::from_toml(&toml);
         assert_eq!(parsed, orig);
+    }
+
+    #[test]
+    fn auto_restore_machine_handles_death_respawn_reload_and_toggle_off() {
+        let mut sm = AutoRestoreMachine::default();
+
+        // 1. Death -> Respawn with same model & prior damage -> waits settle window, then RestoreOutfit.
+        sm.on_player_died();
+        sm.on_player_spawned(10_000, true, true, true);
+        assert_eq!(sm.poll_ready(10_500, true, true), RestoreTrigger::None);
+        assert_eq!(sm.poll_ready(11_500, false, true), RestoreTrigger::None); // not alive yet
+        assert_eq!(sm.poll_ready(11_500, true, true), RestoreTrigger::RestoreOutfit);
+        assert_eq!(sm.poll_ready(12_000, true, true), RestoreTrigger::None); // one-shot
+
+        // 2. Character switch (different model) -> ClearOnly (never applies wrong character's outfit).
+        sm.on_player_spawned(20_000, true, true, false);
+        assert_eq!(sm.poll_ready(21_500, true, true), RestoreTrigger::ClearOnly);
+
+        // 3. Loading screen / savegame reload gap (>= 4000ms) with damage -> RestoreOutfit.
+        sm.on_poll_gap(500, 25_000, true, true);
+        assert_eq!(sm.poll_ready(30_000, true, true), RestoreTrigger::None);
+        sm.on_poll_gap(4_500, 30_000, true, true);
+        assert_eq!(sm.poll_ready(31_499, true, true), RestoreTrigger::None);
+        assert_eq!(sm.poll_ready(31_500, true, true), RestoreTrigger::RestoreOutfit);
+
+        // 4. Toggle OFF preserves damage state (never schedules or triggers auto-restore).
+        sm.on_player_died();
+        sm.on_player_spawned(40_000, false, true, true);
+        sm.on_poll_gap(6_000, 40_000, false, true);
+        assert_eq!(sm.poll_ready(50_000, true, false), RestoreTrigger::None);
     }
 
     #[test]

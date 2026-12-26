@@ -21,16 +21,18 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use viper::appearance::{Item, Outfit};
+use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{EntityKind, Flow, Game, Mod, Ped, Result, TaskKind};
+use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKind};
 
 use crate::catalog::ClothingIndex;
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
 use crate::config::{
     apply_hit_stage, classify_hit_multi, classify_weapon_group, effective_chance_pct,
-    parse_hex_hash_list, select_target_piece, AttackerObservation, ClothingSlot, Config,
-    CooldownGate, DamageCategory, HitOutcome, PriorityPreset, Rng, WornPiece,
+    parse_hex_hash_list, select_target_piece, AttackerObservation, AutoRestoreMachine,
+    ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome, PriorityPreset,
+    RestoreTrigger, Rng, WornPiece,
 };
 use crate::sfx::RipCue;
 
@@ -90,6 +92,15 @@ struct State {
     tracked: BTreeMap<PedKey, PedTrack>,
     /// Per-ped `(last_fired_ms, observed_at_now_ms)` for epoch-independent gunshot detection.
     shot_tracker: BTreeMap<PedKey, (u32, u64)>,
+    /// Pristine player outfit snapshot `(model, items)` preserved across respawn/reload ped swaps.
+    player_snapshot: Option<(Model, Vec<Item>)>,
+    /// Whether the player's clothing has been damaged or removed since the last snapshot/restore.
+    player_damaged: bool,
+    /// Last seen player ped key (detects silent ped-handle resets across save reloads).
+    last_player_key: Option<PedKey>,
+    /// Last poll timestamp (detects loading screen / savegame reload gaps).
+    last_tick_ms: Option<u64>,
+    auto_restore: AutoRestoreMachine,
     rng: Rng,
     restoring: bool,
 }
@@ -103,6 +114,11 @@ impl State {
             weapons_loaded: false,
             tracked: BTreeMap::new(),
             shot_tracker: BTreeMap::new(),
+            player_snapshot: None,
+            player_damaged: false,
+            last_player_key: None,
+            last_tick_ms: None,
+            auto_restore: AutoRestoreMachine::default(),
             rng: Rng::new(0xC0BA_7C10_7419_DA3A),
             restoring: false,
         }
@@ -143,65 +159,144 @@ impl State {
         let _ = s.set("notify_damage", self.cfg.notify_damage);
         let _ = s.set("notify_removal", self.cfg.notify_removal);
         let _ = s.set("play_sfx", self.cfg.play_sfx);
+        let _ = s.set("auto_restore_on_death_reload", self.cfg.auto_restore_on_death_reload);
         let _ = s.save();
     }
 
-    fn tick(&mut self, g: &Game<'_>) {
-        if !self.cfg.enabled {
-            return;
-        }
-        if !self.catalog.ensure_loaded() {
-            return;
-        }
-        self.ensure_weapons(g);
-
-        let now = g.now_ms();
-        let _ = self.rng.next_u64() ^ now;
-
-        let Ok(player) = g.player() else {
-            return;
-        };
-        let player_ped: Ped<'_> = *player;
-        let player_key = PedKey::of(&player_ped);
-        let Ok(player_pos) = player_ped.position() else {
-            return;
-        };
-
-        let all_peds: Vec<Ped<'_>> = g
-            .entities(EntityKind::Ped)
-            .into_iter()
-            .filter_map(|e| e.as_ped())
-            .collect();
-
-        self.update_shot_tracker(&all_peds, now);
-
-        if self.cfg.affect_player {
-            self.process_ped(g, &player_ped, player_key, true, now, &all_peds);
-        }
-
-        if self.cfg.affect_npcs {
-            let max_dist = self.cfg.npc_radius_m as f32;
-            let mut nearby: Vec<(f32, Ped<'_>)> = all_peds
-                .iter()
-                .copied()
-                .filter(|p| PedKey::of(p) != player_key)
-                .filter_map(|p| {
-                    let pos = p.position().ok()?;
-                    let d = pos.distance(player_pos);
-                    (d <= max_dist).then_some((d, p))
-                })
-                .collect();
-            nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (_, npc) in nearby.into_iter().take(MAX_TRACKED_NPCS) {
-                let key = PedKey::of(&npc);
-                self.process_ped(g, &npc, key, false, now, &all_peds);
+    fn on_game_event(&mut self, g: &Game<'_>, ev: &GameEvent<'_>) {
+        match ev {
+            GameEvent::PlayerDied => {
+                self.auto_restore.on_player_died();
             }
+            GameEvent::PlayerSpawned { ped } => {
+                let now = g.now_ms();
+                let cur_model = ped.entity().model().ok();
+                let same_model = match (&self.player_snapshot, cur_model) {
+                    (Some((snap_model, _)), Some(m)) => *snap_model == m,
+                    _ => false,
+                };
+                self.auto_restore.on_player_spawned(
+                    now,
+                    self.cfg.auto_restore_on_death_reload,
+                    self.player_damaged,
+                    same_model,
+                );
+            }
+            _ => {}
         }
+    }
 
-        self.tracked
-            .retain(|&k, t| k == player_key || now.saturating_sub(t.last_seen_ms) < 15_000);
-        self.shot_tracker
-            .retain(|_, &mut (_, seen)| now.saturating_sub(seen) < 15_000);
+    fn clear_player_damage_state(&mut self, player_key: PedKey) {
+        self.player_damaged = false;
+        self.player_snapshot = None;
+        if let Some(t) = self.tracked.get_mut(&player_key) {
+            t.damaged_items.clear();
+            t.original_items = None;
+            t.stripped_count = 0;
+            t.cooldown.reset();
+        }
+    }
+
+    fn tick(state: &Rc<RefCell<State>>, g: &Game<'_>) {
+        let now = g.now_ms();
+        let restore_action = {
+            let mut st = state.borrow_mut();
+            if let Some(prev) = st.last_tick_ms {
+                let gap = now.saturating_sub(prev);
+                let enabled = st.cfg.auto_restore_on_death_reload;
+                let had_damage = st.player_damaged;
+                st.auto_restore.on_poll_gap(gap, now, enabled, had_damage);
+            }
+            st.last_tick_ms = Some(now);
+
+            if !st.cfg.enabled {
+                return;
+            }
+            if !st.catalog.ensure_loaded() {
+                return;
+            }
+            st.ensure_weapons(g);
+
+            let _ = st.rng.next_u64() ^ now;
+
+            let Ok(player) = g.player() else {
+                return;
+            };
+            let player_ped: Ped<'_> = *player;
+            let player_key = PedKey::of(&player_ped);
+            let is_alive = player_ped.death_state().ok() == Some(DeathState::Alive);
+
+            // Detect silent ped-handle reset (e.g. save reload / mission restart without event).
+            if let Some(prev_key) = st.last_player_key {
+                if prev_key != player_key {
+                    let cur_model = player_ped.entity().model().ok();
+                    let same_model = match (&st.player_snapshot, cur_model) {
+                        (Some((snap_model, _)), Some(m)) => *snap_model == m,
+                        _ => false,
+                    };
+                    let enabled = st.cfg.auto_restore_on_death_reload;
+                    let had_damage = st.player_damaged;
+                    st.auto_restore.on_player_spawned(now, enabled, had_damage, same_model);
+                }
+            }
+            st.last_player_key = Some(player_key);
+
+            let enabled = st.cfg.auto_restore_on_death_reload;
+            let trigger = st.auto_restore.poll_ready(now, is_alive, enabled);
+            if trigger == RestoreTrigger::ClearOnly {
+                st.clear_player_damage_state(player_key);
+                st.tracked.retain(|&k, _| k == player_key);
+            }
+
+            if trigger == RestoreTrigger::RestoreOutfit {
+                true
+            } else {
+                let Ok(player_pos) = player_ped.position() else {
+                    return;
+                };
+
+                let all_peds: Vec<Ped<'_>> = g
+                    .entities(EntityKind::Ped)
+                    .into_iter()
+                    .filter_map(|e| e.as_ped())
+                    .collect();
+
+                st.update_shot_tracker(&all_peds, now);
+
+                if st.cfg.affect_player && is_alive {
+                    st.process_ped(g, &player_ped, player_key, true, now, &all_peds);
+                }
+
+                if st.cfg.affect_npcs {
+                    let max_dist = st.cfg.npc_radius_m as f32;
+                    let mut nearby: Vec<(f32, Ped<'_>)> = all_peds
+                        .iter()
+                        .copied()
+                        .filter(|p| PedKey::of(p) != player_key)
+                        .filter_map(|p| {
+                            let pos = p.position().ok()?;
+                            let d = pos.distance(player_pos);
+                            (d <= max_dist).then_some((d, p))
+                        })
+                        .collect();
+                    nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (_, npc) in nearby.into_iter().take(MAX_TRACKED_NPCS) {
+                        let key = PedKey::of(&npc);
+                        st.process_ped(g, &npc, key, false, now, &all_peds);
+                    }
+                }
+
+                st.tracked
+                    .retain(|&k, t| k == player_key || now.saturating_sub(t.last_seen_ms) < 15_000);
+                st.shot_tracker
+                    .retain(|_, &mut (_, seen)| now.saturating_sub(seen) < 15_000);
+                false
+            }
+        };
+
+        if restore_action {
+            let _ = State::restore_player_outfit(state, g, true);
+        }
     }
 
     fn update_shot_tracker(&mut self, all_peds: &[Ped<'_>], now: u64) {
@@ -336,7 +431,15 @@ impl State {
         };
 
         if track.original_items.is_none() {
-            track.original_items = Some(items);
+            track.original_items = Some(items.clone());
+        }
+        if is_player {
+            if self.player_snapshot.is_none() {
+                if let Ok(model) = ped.entity().model() {
+                    self.player_snapshot = Some((model, items));
+                }
+            }
+            self.player_damaged = true;
         }
 
         let outcome = apply_hit_stage(target, &mut track.damaged_items, self.cfg.damaged_before_removal);
@@ -444,30 +547,41 @@ impl State {
         classify_hit_multi(on_fire, nearby_fire, delta, &attackers)
     }
 
-    fn restore_player_outfit(state: &Rc<RefCell<State>>, g: &Game<'_>) -> Result<()> {
+    fn restore_player_outfit(state: &Rc<RefCell<State>>, g: &Game<'_>, silent_if_none: bool) -> Result<()> {
         let player = g.player()?;
         let ped: Ped<'_> = *player;
         let key = PedKey::of(&ped);
+        let cur_model = ped.entity().model().ok();
 
         let orig_items = {
             let mut st = state.borrow_mut();
             if st.restoring {
-                let _ = g.notify("Outfit restore already in progress...");
+                if !silent_if_none {
+                    let _ = g.notify("Outfit restore already in progress...");
+                }
                 return Ok(());
             }
-            let Some(track) = st.tracked.get_mut(&key) else {
-                let _ = g.notify("No combat clothing damage to restore.");
-                return Ok(());
-            };
-            track.damaged_items.clear();
-            track.cooldown.reset();
-            let items = track.original_items.take();
-            track.stripped_count = 0;
-            items
+            let from_track = st.tracked.get_mut(&key).and_then(|t| {
+                t.damaged_items.clear();
+                t.cooldown.reset();
+                t.stripped_count = 0;
+                t.original_items.take()
+            });
+            let from_snapshot = st.player_snapshot.take().and_then(|(m, items)| {
+                if cur_model.is_none_or(|cm| cm == m) {
+                    Some(items)
+                } else {
+                    None
+                }
+            });
+            st.player_damaged = false;
+            from_track.or(from_snapshot)
         };
 
         let Some(items) = orig_items else {
-            let _ = g.notify("Outfit is already intact.");
+            if !silent_if_none {
+                let _ = g.notify("Outfit is already intact.");
+            }
             return Ok(());
         };
 
@@ -480,21 +594,32 @@ impl State {
         }
         if added == 0 {
             outfit.release(g);
-            let _ = g.notify("Nothing to restore.");
+            if !silent_if_none {
+                let _ = g.notify("Nothing to restore.");
+            }
             return Ok(());
         }
 
         state.borrow_mut().restoring = true;
         let st_done = state.clone();
+        let notify_auto = state.borrow().cfg.notify_removal;
         let res = outfit.apply(g, &ped, move |g, result| {
             outfit.release(g);
             st_done.borrow_mut().restoring = false;
             match result {
                 Ok(()) => {
-                    let _ = g.notify("Outfit restored!");
+                    if !silent_if_none || notify_auto {
+                        let _ = g.notify(if silent_if_none {
+                            "Combat clothing auto-restored!"
+                        } else {
+                            "Outfit restored!"
+                        });
+                    }
                 }
                 Err(e) => {
-                    let _ = g.notify(&format!("Could not restore outfit: {e}"));
+                    if !silent_if_none {
+                        let _ = g.notify(&format!("Could not restore outfit: {e}"));
+                    }
                 }
             }
             Ok(())
@@ -555,6 +680,8 @@ impl SharedMenu {
                 .description("Show notification when clothing is torn off."),
             Row::toggle("Tear / Rip SFX", c.play_sfx)
                 .description("Play crisp procedural cloth-rip audio on damage & removal."),
+            Row::toggle("Auto-Restore on Death / Reload", c.auto_restore_on_death_reload)
+                .description("Automatically restore clothing after death/respawn or save reload."),
             Row::action("Restore Player Outfit")
                 .description("Restore any clothing removed during combat."),
         ]
@@ -630,6 +757,7 @@ impl MenuHandler for SharedMenu {
                     11 => st.cfg.notify_damage = on,
                     12 => st.cfg.notify_removal = on,
                     13 => st.cfg.play_sfx = on,
+                    14 => st.cfg.auto_restore_on_death_reload = on,
                     _ => return Ok(()),
                 }
                 st.save_config(g);
@@ -689,8 +817,8 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                14 => {
-                    State::restore_player_outfit(&self.0, g)?;
+                15 => {
+                    State::restore_player_outfit(&self.0, g, false)?;
                 }
                 _ => {}
             },
@@ -744,6 +872,9 @@ fn load_config(m: &mut Mod) -> Config {
     if let Some(b) = m.setting_bool("notify_damage") { cfg.notify_damage = b; }
     if let Some(b) = m.setting_bool("notify_removal") { cfg.notify_removal = b; }
     if let Some(b) = m.setting_bool("play_sfx") { cfg.play_sfx = b; }
+    if let Some(b) = m.setting_bool("auto_restore_on_death_reload") {
+        cfg.auto_restore_on_death_reload = b;
+    }
     cfg.clamp()
 }
 
@@ -756,16 +887,23 @@ fn register(m: &mut Mod) {
 
     // Unbound hotkey action for restoring the player's outfit.
     let st_restore = state.clone();
-    m.unbound_action("restore_outfit", move |g| State::restore_player_outfit(&st_restore, g));
+    m.unbound_action("restore_outfit", move |g| State::restore_player_outfit(&st_restore, g, false));
+
+    // Death / respawn / reload observer for Auto-Restore on Death / Reload.
+    let st_ev = state.clone();
+    m.on_game_event(move |g, ev| {
+        if let Ok(mut s) = st_ev.try_borrow_mut() {
+            s.on_game_event(g, ev);
+        }
+        Ok(())
+    });
 
     // Periodic combat damage monitor.
     let st_tick = state.clone();
     m.on_start(move |g| {
         let st = st_tick.clone();
         g.every(POLL_MS, move |g| {
-            if let Ok(mut s) = st.try_borrow_mut() {
-                s.tick(g);
-            }
+            State::tick(&st, g);
             Ok(Flow::Continue)
         });
         Ok(())
@@ -777,6 +915,7 @@ fn register(m: &mut Mod) {
         if let Ok(mut s) = st_unload.try_borrow_mut() {
             s.tracked.clear();
             s.shot_tracker.clear();
+            s.auto_restore.reset();
         }
         Ok(())
     });

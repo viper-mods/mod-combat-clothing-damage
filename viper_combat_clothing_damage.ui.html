@@ -165,6 +165,10 @@
       <label>Tear / Rip SFX <span class="hint">Procedural cloth-rip audio (zero external files).</span></label>
       <input id="play_sfx" type="checkbox" checked />
     </div>
+    <div class="row">
+      <label>Auto-Restore on Death / Reload <span class="hint">Automatically restore clothing after death/respawn or save reload.</span></label>
+      <input id="auto_restore_on_death_reload" type="checkbox" checked />
+    </div>
   </div>
 
   <div id="status" class="status">Ready.</div>
@@ -175,7 +179,7 @@
       'slot_outerwear', 'slot_top', 'slot_bottoms', 'slot_shoes', 'slot_headwear',
       'slot_masks', 'slot_eyewear', 'slot_gloves', 'slot_jewelry', 'slot_bags',
       'slot_accessories', 'slot_underwear',
-      'notify_damage', 'notify_removal', 'play_sfx'
+      'notify_damage', 'notify_removal', 'play_sfx', 'auto_restore_on_death_reload'
     ];
     const INTS = [
       'npc_radius_m', 'chance_bladed', 'chance_explosion', 'chance_firearm',

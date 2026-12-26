@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-beta.2
+
+- Added **Auto-Restore on Death / Reload** toggle (`auto_restore_on_death_reload`, **ON by default**) in the in-game Mod Menu, persisted TOML config, and VIper Launcher settings UI.
+  - Automatically restores the player's pristine outfit and clears combat damage state after dying & respawning (waiting ~1.5 s after respawn so hospital fade-in completes cleanly) or reloading a save / restarting a mission.
+  - Safely verifies the respawned ped has the same character model so character switches (Jason <-> Lucia) are never overwritten.
+  - When toggled OFF, combat clothing damage state is preserved across death/reload and can still be restored manually at any time.
+
 ## v0.2.0-beta.1
 
 - Added a dedicated **Clothing Slots** submenu (both in-game and in the VIper Launcher settings UI) with individual persisted toggles for every damageable clothing slot: **Outerwear / Jackets**, **Tops / Shirts**, **Bottoms / Pants**, **Shoes / Footwear**, **Headwear / Hats**, **Masks**, **Eyewear / Glasses**, **Gloves**, **Jewelry**, **Bags**, **Accessories / Gear**, and **Underwear** (off by default).
