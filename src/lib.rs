@@ -11,6 +11,7 @@ extern crate alloc;
 
 mod catalog;
 mod config;
+mod sfx;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -20,27 +21,25 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use viper::appearance::{Item, Outfit};
-use viper::audio;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::{EntityKind, Flow, Game, Mod, Ped, Result, TaskKind};
 
 use crate::catalog::ClothingIndex;
+#[cfg(not(test))]
+use crate::config::classify_weapon_group_hash;
 use crate::config::{
-    apply_hit_stage, classify_hit_multi, classify_weapon_group, classify_weapon_group_hash,
-    effective_chance_pct, select_target_piece, AttackerObservation, Config, CooldownGate,
-    DamageCategory, HitOutcome, PriorityPreset, Rng, WornPiece,
+    apply_hit_stage, classify_hit_multi, classify_weapon_group, effective_chance_pct,
+    parse_hex_hash_list, select_target_piece, AttackerObservation, ClothingSlot, Config,
+    CooldownGate, DamageCategory, HitOutcome, PriorityPreset, Rng, WornPiece,
 };
-
-/// Verified GTA VI frontend audio set and sound hashes (zero external audio files).
-const MENU_SOUNDS: u32 = 0xC39B_8368;
-const SOUND_DAMAGE: u32 = 0x2290_93E8;
-const SOUND_REMOVE: u32 = 0x9437_2832;
+use crate::sfx::RipCue;
 
 const POLL_MS: u64 = 150;
 const RECENT_SHOT_WINDOW_MS: u64 = 2000;
 const MAX_TRACKED_NPCS: usize = 24;
 const PAGE_MAIN: u32 = 1;
 const PAGE_CHANCES: u32 = 2;
+const PAGE_SLOTS: u32 = 3;
 
 #[cfg(not(test))]
 viper::register!(register);
@@ -135,7 +134,10 @@ impl State {
         let _ = s.set("priority", self.cfg.priority.key());
         let _ = s.set("random_order", self.cfg.random_order);
         let _ = s.set("damaged_before_removal", self.cfg.damaged_before_removal);
-        let _ = s.set("strip_underwear", self.cfg.strip_underwear);
+        for slot in ClothingSlot::ALL {
+            let _ = s.set(slot.setting_key(), self.cfg.slot_enabled(slot));
+        }
+        let _ = s.set("strip_underwear", self.cfg.slot_underwear);
         let _ = s.set("cooldown_ms", self.cfg.cooldown_ms as i64);
         let _ = s.set("min_damage_hp", self.cfg.min_damage_hp as i64);
         let _ = s.set("notify_damage", self.cfg.notify_damage);
@@ -171,7 +173,6 @@ impl State {
             .filter_map(|e| e.as_ped())
             .collect();
 
-        // Update gunshot timestamps for all live peds before evaluating hits.
         self.update_shot_tracker(&all_peds, now);
 
         if self.cfg.affect_player {
@@ -220,8 +221,6 @@ impl State {
                     }
                 }
                 None => {
-                    // First time seeing this ped: treat as recent only if ts is close to now_ms
-                    // (handles freshly-spawned shooters that fired immediately).
                     let fresh = (now as u32).wrapping_sub(ts) <= RECENT_SHOT_WINDOW_MS as u32;
                     let seen_at = if fresh {
                         now
@@ -319,11 +318,13 @@ impl State {
         let worn: Vec<WornPiece> = items
             .iter()
             .filter_map(|&it| {
-                self.catalog.slot_of(it.hash).map(|slot| WornPiece {
-                    hash: it.hash,
-                    variant: it.variant,
-                    slot,
-                })
+                self.catalog
+                    .slot_of(it.hash, &self.cfg.excluded_hashes)
+                    .map(|slot| WornPiece {
+                        hash: it.hash,
+                        variant: it.variant,
+                        slot,
+                    })
             })
             .collect();
 
@@ -345,12 +346,12 @@ impl State {
             HitOutcome::Damaged(piece) => {
                 if is_player {
                     if self.cfg.play_sfx {
-                        let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_DAMAGE);
+                        sfx::play_rip(RipCue::Fray);
                     }
                     if self.cfg.notify_damage {
                         let _ = g.notify(&format!(
                             "Clothing damaged: {} frayed by {}!",
-                            piece.slot.label(),
+                            piece.slot.short_label(),
                             category.label()
                         ));
                     }
@@ -361,12 +362,12 @@ impl State {
                     track.stripped_count = track.stripped_count.saturating_add(1);
                     if is_player {
                         if self.cfg.play_sfx {
-                            let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_REMOVE);
+                            sfx::play_rip(RipCue::TearOff);
                         }
                         if self.cfg.notify_removal {
                             let _ = g.notify(&format!(
                                 "Clothing torn off: {} destroyed by {}!",
-                                piece.slot.label(),
+                                piece.slot.short_label(),
                                 category.label()
                             ));
                         }
@@ -485,15 +486,11 @@ impl State {
 
         state.borrow_mut().restoring = true;
         let st_done = state.clone();
-        let play_sfx = state.borrow().cfg.play_sfx;
         let res = outfit.apply(g, &ped, move |g, result| {
             outfit.release(g);
             st_done.borrow_mut().restoring = false;
             match result {
                 Ok(()) => {
-                    if play_sfx {
-                        let _ = audio::play_frontend(g, MENU_SOUNDS, SOUND_DAMAGE);
-                    }
                     let _ = g.notify("Outfit restored!");
                 }
                 Err(e) => {
@@ -537,15 +534,15 @@ impl SharedMenu {
                 .description("Press Select to cycle NPC scan radius (10-60 m)."),
             Row::submenu("Damage Chances (%)")
                 .description("Adjust per-weapon-category clothing tear probabilities."),
+            Row::submenu("Clothing Slots")
+                .description("Enable or disable damage individually per slot (Masks, Jewelry, Tops, etc.)."),
             Row::action("Priority Order")
                 .detail(c.priority.label())
                 .description("Press Select to cycle slot priority when Random Order is off."),
             Row::toggle("Random Order", c.random_order)
-                .description("Pick any worn removable clothing piece at random."),
+                .description("Pick any enabled worn clothing piece at random."),
             Row::toggle("Damaged Before Removal", c.damaged_before_removal)
                 .description("First hit tears/frays a garment; second hit removes it."),
-            Row::toggle("Include Underwear", c.strip_underwear)
-                .description("Allow underwear/bras/lingerie to be removed last (off by default)."),
             Row::action("Hit Cooldown")
                 .detail(format!("{} ms", c.cooldown_ms))
                 .description("Press Select to cycle per-ped cooldown (500-5000 ms)."),
@@ -557,7 +554,7 @@ impl SharedMenu {
             Row::toggle("Removal Notifications", c.notify_removal)
                 .description("Show notification when clothing is torn off."),
             Row::toggle("Tear / Rip SFX", c.play_sfx)
-                .description("Play built-in audio cues on clothing damage & removal."),
+                .description("Play crisp procedural cloth-rip audio on damage & removal."),
             Row::action("Restore Player Outfit")
                 .description("Restore any clothing removed during combat."),
         ]
@@ -582,12 +579,36 @@ impl SharedMenu {
         ]
     }
 
+    fn slots_rows(&self) -> Vec<Row> {
+        let st = self.0.borrow();
+        let c = &st.cfg;
+        ClothingSlot::ALL
+            .iter()
+            .map(|&slot| {
+                let desc = match slot {
+                    ClothingSlot::Underwear => {
+                        "Allow underwear/bras/lingerie to be damaged (off by default)."
+                    }
+                    ClothingSlot::Accessories => {
+                        "Belts, holsters, headphones, straps, badges (anchor/custom pieces always excluded)."
+                    }
+                    _ => "Allow this clothing slot to be damaged and removed in combat.",
+                };
+                Row::toggle(slot.label(), c.slot_enabled(slot)).description(desc)
+            })
+            .collect()
+    }
+
     fn main_page(&self) -> Page {
         Page::new(PAGE_MAIN, "Combat Clothing Damage", self.main_rows())
     }
 
     fn chances_page(&self) -> Page {
         Page::new(PAGE_CHANCES, "Damage Chances (%)", self.chances_rows())
+    }
+
+    fn slots_page(&self) -> Page {
+        Page::new(PAGE_SLOTS, "Clothing Slots", self.slots_rows())
     }
 }
 
@@ -604,15 +625,21 @@ impl MenuHandler for SharedMenu {
                     0 => st.cfg.enabled = on,
                     1 => st.cfg.affect_player = on,
                     2 => st.cfg.affect_npcs = on,
-                    6 => st.cfg.random_order = on,
-                    7 => st.cfg.damaged_before_removal = on,
-                    8 => st.cfg.strip_underwear = on,
+                    7 => st.cfg.random_order = on,
+                    8 => st.cfg.damaged_before_removal = on,
                     11 => st.cfg.notify_damage = on,
                     12 => st.cfg.notify_removal = on,
                     13 => st.cfg.play_sfx = on,
                     _ => return Ok(()),
                 }
                 st.save_config(g);
+            }
+            Event::Toggled { page: PAGE_SLOTS, row, on } => {
+                if let Some(&slot) = ClothingSlot::ALL.get(row) {
+                    let mut st = self.0.borrow_mut();
+                    st.cfg.set_slot_enabled(slot, on);
+                    st.save_config(g);
+                }
             }
             Event::Selected { page: PAGE_MAIN, row } => match row {
                 3 => {
@@ -629,6 +656,9 @@ impl MenuHandler for SharedMenu {
                     menu.push(self.chances_page());
                 }
                 5 => {
+                    menu.push(self.slots_page());
+                }
+                6 => {
                     {
                         let mut st = self.0.borrow_mut();
                         let next = (st.cfg.priority.as_index() + 1) % PriorityPreset::ALL.len();
@@ -699,7 +729,16 @@ fn load_config(m: &mut Mod) -> Config {
     if let Some(s) = m.setting("priority") { cfg.priority = PriorityPreset::from_key(s); }
     if let Some(b) = m.setting_bool("random_order") { cfg.random_order = b; }
     if let Some(b) = m.setting_bool("damaged_before_removal") { cfg.damaged_before_removal = b; }
-    if let Some(b) = m.setting_bool("strip_underwear") { cfg.strip_underwear = b; }
+    // Legacy `strip_underwear` key still honored if `slot_underwear` isn't explicitly set.
+    if let Some(b) = m.setting_bool("strip_underwear") { cfg.slot_underwear = b; }
+    for slot in ClothingSlot::ALL {
+        if let Some(b) = m.setting_bool(slot.setting_key()) {
+            cfg.set_slot_enabled(slot, b);
+        }
+    }
+    if let Some(s) = m.setting("excluded_hashes") {
+        cfg.excluded_hashes = parse_hex_hash_list(s);
+    }
     if let Some(n) = m.setting_u64("cooldown_ms") { cfg.cooldown_ms = n as u32; }
     if let Some(n) = m.setting_u64("min_damage_hp") { cfg.min_damage_hp = n as u32; }
     if let Some(b) = m.setting_bool("notify_damage") { cfg.notify_damage = b; }

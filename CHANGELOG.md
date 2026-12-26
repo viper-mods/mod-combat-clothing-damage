@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0-beta.1
+
+- Added a dedicated **Clothing Slots** submenu (both in-game and in the VIper Launcher settings UI) with individual persisted toggles for every damageable clothing slot: **Outerwear / Jackets**, **Tops / Shirts**, **Bottoms / Pants**, **Shoes / Footwear**, **Headwear / Hats**, **Masks**, **Eyewear / Glasses**, **Gloves**, **Jewelry**, **Bags**, **Accessories / Gear**, and **Underwear** (off by default).
+- Permanently excluded **Appearance Menu / Outfit Tools anchor & custom pieces**:
+  - Automatically reads `mods\viper_appearance_menu\pieces.txt` (if present) and permanently excludes all custom/cloned piece hashes.
+  - Permanently excludes all anchor/technical/identity kinds (`pins`, `tags`, `tapes`, `patches`, `medical`, `hairaccs`, `specialcase`, `fitted`, `*presets`, all piercings, nails, and all `kept` body/hair/skin/tattoo/makeup kinds) so custom body/outfit swaps (Appearance Menu, Outfit Tools, Modmee, VISF, CBBE) never break.
+  - Added optional `excluded_hashes` TOML setting for excluding any additional custom anchor hex hashes.
+- Fixed silent clothing rip/tear audio: replaced the quiet/muted in-game menu click with procedurally synthesized 22,050 Hz 16-bit mono fabric fray & tear-off WAV cues played asynchronously via dynamically resolved `winmm.dll::PlaySoundA` (`SND_MEMORY | SND_ASYNC | SND_NODEFAULT`, zero static imports, zero external files).
+
 ## v0.1.0-beta.2
 
 - Fixed bullet / gunfire hits being misclassified as blunt / fist damage:

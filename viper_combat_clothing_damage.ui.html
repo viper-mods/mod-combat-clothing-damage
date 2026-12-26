@@ -36,8 +36,13 @@
       padding: 6px 0;
     }
     .row label { flex: 1; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 6px 16px;
+    }
     .hint { color: var(--muted); font-size: 12px; display: block; }
-    input[type="number"], select {
+    input[type="number"], input[type="text"], select {
       background: rgba(0, 0, 0, 0.35);
       color: var(--fg);
       border: 1px solid var(--border);
@@ -45,6 +50,7 @@
       padding: 4px 8px;
       min-width: 110px;
     }
+    input[type="text"] { min-width: 200px; }
     input[type="checkbox"] {
       width: 18px;
       height: 18px;
@@ -83,19 +89,37 @@
     <div class="row">
       <label>Priority Order</label>
       <select id="priority">
-        <option value="outerwear_first">Outerwear &gt; Top &gt; Acc &gt; Pants &gt; Shoes</option>
-        <option value="accessories_first">Acc &gt; Outerwear &gt; Top &gt; Pants &gt; Shoes</option>
-        <option value="top_first">Top &gt; Outerwear &gt; Pants &gt; Shoes &gt; Acc</option>
-        <option value="bottoms_first">Pants &gt; Shoes &gt; Outerwear &gt; Top &gt; Acc</option>
+        <option value="outerwear_first">Outerwear &gt; Top &gt; Gear &gt; Pants &gt; Shoes</option>
+        <option value="accessories_first">Gear &gt; Outerwear &gt; Top &gt; Pants &gt; Shoes</option>
+        <option value="top_first">Top &gt; Outerwear &gt; Pants &gt; Shoes &gt; Gear</option>
+        <option value="bottoms_first">Pants &gt; Shoes &gt; Outerwear &gt; Top &gt; Gear</option>
       </select>
     </div>
     <div class="row">
-      <label>Random Order <span class="hint">Ignore priority and pick a random worn piece.</span></label>
+      <label>Random Order <span class="hint">Ignore priority and pick a random enabled worn piece.</span></label>
       <input id="random_order" type="checkbox" />
     </div>
-    <div class="row">
-      <label>Include Underwear <span class="hint">Off by default; removed last when enabled.</span></label>
-      <input id="strip_underwear" type="checkbox" />
+  </div>
+
+  <div class="card">
+    <h2>Clothing Slots <span class="hint">Toggle damage per slot. Anchor/custom Appearance Menu &amp; Outfit Tools pieces are always excluded.</span></h2>
+    <div class="grid">
+      <div class="row"><label>Outerwear / Jackets</label><input id="slot_outerwear" type="checkbox" checked /></div>
+      <div class="row"><label>Tops / Shirts</label><input id="slot_top" type="checkbox" checked /></div>
+      <div class="row"><label>Bottoms / Pants</label><input id="slot_bottoms" type="checkbox" checked /></div>
+      <div class="row"><label>Shoes / Footwear</label><input id="slot_shoes" type="checkbox" checked /></div>
+      <div class="row"><label>Headwear / Hats</label><input id="slot_headwear" type="checkbox" checked /></div>
+      <div class="row"><label>Masks</label><input id="slot_masks" type="checkbox" checked /></div>
+      <div class="row"><label>Eyewear / Glasses</label><input id="slot_eyewear" type="checkbox" checked /></div>
+      <div class="row"><label>Gloves</label><input id="slot_gloves" type="checkbox" checked /></div>
+      <div class="row"><label>Jewelry</label><input id="slot_jewelry" type="checkbox" checked /></div>
+      <div class="row"><label>Bags</label><input id="slot_bags" type="checkbox" checked /></div>
+      <div class="row"><label>Accessories / Gear</label><input id="slot_accessories" type="checkbox" checked /></div>
+      <div class="row"><label>Underwear (off by default)</label><input id="slot_underwear" type="checkbox" /></div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <label>Extra Excluded Hashes <span class="hint">Optional comma-separated hex item hashes to never damage.</span></label>
+      <input id="excluded_hashes" type="text" placeholder="e.g. 1234ABCD, 5678EF01" />
     </div>
   </div>
 
@@ -138,7 +162,7 @@
       <input id="notify_removal" type="checkbox" checked />
     </div>
     <div class="row">
-      <label>Tear / Rip SFX</label>
+      <label>Tear / Rip SFX <span class="hint">Procedural cloth-rip audio (zero external files).</span></label>
       <input id="play_sfx" type="checkbox" checked />
     </div>
   </div>
@@ -147,8 +171,11 @@
 
   <script>
     const BOOLS = [
-      'enabled', 'affect_player', 'affect_npcs', 'damaged_before_removal',
-      'random_order', 'strip_underwear', 'notify_damage', 'notify_removal', 'play_sfx'
+      'enabled', 'affect_player', 'affect_npcs', 'damaged_before_removal', 'random_order',
+      'slot_outerwear', 'slot_top', 'slot_bottoms', 'slot_shoes', 'slot_headwear',
+      'slot_masks', 'slot_eyewear', 'slot_gloves', 'slot_jewelry', 'slot_bags',
+      'slot_accessories', 'slot_underwear',
+      'notify_damage', 'notify_removal', 'play_sfx'
     ];
     const INTS = [
       'npc_radius_m', 'chance_bladed', 'chance_explosion', 'chance_firearm',
@@ -161,17 +188,23 @@
       for (const id of BOOLS) {
         if (typeof m[id] === 'boolean') document.getElementById(id).checked = m[id];
       }
+      if (typeof m.slot_underwear !== 'boolean' && typeof m.strip_underwear === 'boolean') {
+        document.getElementById('slot_underwear').checked = m.strip_underwear;
+      }
       for (const id of INTS) {
         if (typeof m[id] === 'number') document.getElementById(id).value = String(m[id]);
       }
       if (typeof m.priority === 'string') document.getElementById('priority').value = m.priority;
+      if (typeof m.excluded_hashes === 'string') document.getElementById('excluded_hashes').value = m.excluded_hashes;
     }
 
     async function save() {
       const m = Object.assign({}, parsed.mod || {});
       for (const id of BOOLS) m[id] = document.getElementById(id).checked;
+      m.strip_underwear = m.slot_underwear;
       for (const id of INTS) m[id] = Number(document.getElementById(id).value) || 0;
       m.priority = document.getElementById('priority').value;
+      m.excluded_hashes = document.getElementById('excluded_hashes').value.trim();
       parsed = Object.assign({}, parsed, { mod: m });
       if (window.viperMod && window.viperMod.saveParsed) {
         await window.viperMod.saveParsed(parsed);
@@ -179,7 +212,7 @@
       }
     }
 
-    for (const id of [...BOOLS, ...INTS, 'priority']) {
+    for (const id of [...BOOLS, ...INTS, 'priority', 'excluded_hashes']) {
       document.getElementById(id).addEventListener('change', save);
     }
 

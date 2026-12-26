@@ -1,7 +1,7 @@
 [package]
 name = "viper-combat-clothing-damage"
 description = "Dynamic combat clothing damage and tearing for Jason, Lucia, and nearby NPCs with configurable per-weapon-type probabilities, slot priority order, multi-stage damage, notifications, SFX, and one-click outfit restore."
-version = "0.1.0-beta.2"
+version = "0.2.0-beta.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

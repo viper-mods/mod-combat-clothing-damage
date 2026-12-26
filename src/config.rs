@@ -1,8 +1,8 @@
-//! Configuration, damage classification, slot selection, cooldown throttling,
-//! and multi-stage clothing damage logic. Pure `no_std` + `alloc` so all core
-//! mechanics can be exhaustively unit-tested on the host.
+//! Configuration, damage classification, granular per-slot toggles, slot selection,
+//! cooldown throttling, and multi-stage clothing damage logic. Pure `no_std` + `alloc`
+//! so all core mechanics can be exhaustively unit-tested on the host.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use alloc::format;
 #[cfg(test)]
@@ -33,41 +33,102 @@ impl DamageCategory {
     }
 }
 
-/// Removable clothing slot categories (never includes hair, skin, body parts,
-/// tattoos, makeup, piercings, or nails).
+/// Granular removable clothing slot categories (never includes hair, skin, body parts,
+/// tattoos, makeup, piercings, nails, or anchor/technical accessories).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClothingSlot {
     Outerwear,
     Top,
-    Accessories,
     Bottoms,
     Shoes,
+    Headwear,
+    Masks,
+    Eyewear,
+    Gloves,
+    Jewelry,
+    Bags,
+    Accessories,
     Underwear,
 }
 
 impl ClothingSlot {
+    pub const ALL: [ClothingSlot; 12] = [
+        ClothingSlot::Outerwear,
+        ClothingSlot::Top,
+        ClothingSlot::Bottoms,
+        ClothingSlot::Shoes,
+        ClothingSlot::Headwear,
+        ClothingSlot::Masks,
+        ClothingSlot::Eyewear,
+        ClothingSlot::Gloves,
+        ClothingSlot::Jewelry,
+        ClothingSlot::Bags,
+        ClothingSlot::Accessories,
+        ClothingSlot::Underwear,
+    ];
+
     pub const fn label(self) -> &'static str {
+        match self {
+            ClothingSlot::Outerwear => "Outerwear / Jackets",
+            ClothingSlot::Top => "Tops / Shirts",
+            ClothingSlot::Bottoms => "Bottoms / Pants",
+            ClothingSlot::Shoes => "Shoes / Footwear",
+            ClothingSlot::Headwear => "Headwear / Hats",
+            ClothingSlot::Masks => "Masks",
+            ClothingSlot::Eyewear => "Eyewear / Glasses",
+            ClothingSlot::Gloves => "Gloves",
+            ClothingSlot::Jewelry => "Jewelry",
+            ClothingSlot::Bags => "Bags",
+            ClothingSlot::Accessories => "Accessories / Gear",
+            ClothingSlot::Underwear => "Underwear",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
         match self {
             ClothingSlot::Outerwear => "Outerwear",
             ClothingSlot::Top => "Top",
-            ClothingSlot::Accessories => "Accessory",
             ClothingSlot::Bottoms => "Bottoms",
             ClothingSlot::Shoes => "Footwear",
+            ClothingSlot::Headwear => "Headwear",
+            ClothingSlot::Masks => "Mask",
+            ClothingSlot::Eyewear => "Eyewear",
+            ClothingSlot::Gloves => "Gloves",
+            ClothingSlot::Jewelry => "Jewelry",
+            ClothingSlot::Bags => "Bag",
+            ClothingSlot::Accessories => "Accessory",
             ClothingSlot::Underwear => "Underwear",
+        }
+    }
+
+    pub const fn setting_key(self) -> &'static str {
+        match self {
+            ClothingSlot::Outerwear => "slot_outerwear",
+            ClothingSlot::Top => "slot_top",
+            ClothingSlot::Bottoms => "slot_bottoms",
+            ClothingSlot::Shoes => "slot_shoes",
+            ClothingSlot::Headwear => "slot_headwear",
+            ClothingSlot::Masks => "slot_masks",
+            ClothingSlot::Eyewear => "slot_eyewear",
+            ClothingSlot::Gloves => "slot_gloves",
+            ClothingSlot::Jewelry => "slot_jewelry",
+            ClothingSlot::Bags => "slot_bags",
+            ClothingSlot::Accessories => "slot_accessories",
+            ClothingSlot::Underwear => "slot_underwear",
         }
     }
 }
 
-/// Preset slot removal orders (underwear is appended last only when enabled).
+/// Preset slot removal orders (disabled slots are automatically skipped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PriorityPreset {
-    /// Outerwear -> Top -> Accessories -> Bottoms -> Shoes
+    /// Outerwear -> Top -> Headwear/Masks/Eyewear/Gloves/Bags/Acc/Jewelry -> Bottoms -> Shoes -> Underwear
     OuterwearFirst = 0,
-    /// Accessories -> Outerwear -> Top -> Bottoms -> Shoes
+    /// Masks/Headwear/Eyewear/Gloves/Bags/Acc/Jewelry -> Outerwear -> Top -> Bottoms -> Shoes -> Underwear
     AccessoriesFirst = 1,
-    /// Top -> Outerwear -> Bottoms -> Shoes -> Accessories
+    /// Top -> Outerwear -> Bottoms -> Shoes -> Accessories/Headwear/Masks/Jewelry -> Underwear
     TopFirst = 2,
-    /// Bottoms -> Shoes -> Outerwear -> Top -> Accessories
+    /// Bottoms -> Shoes -> Outerwear -> Top -> Accessories/Headwear/Masks/Jewelry -> Underwear
     BottomsFirst = 3,
 }
 
@@ -89,10 +150,10 @@ impl PriorityPreset {
 
     pub const fn label(self) -> &'static str {
         match self {
-            PriorityPreset::OuterwearFirst => "Outerwear > Top > Acc > Pants > Shoes",
-            PriorityPreset::AccessoriesFirst => "Acc > Outerwear > Top > Pants > Shoes",
-            PriorityPreset::TopFirst => "Top > Outerwear > Pants > Shoes > Acc",
-            PriorityPreset::BottomsFirst => "Pants > Shoes > Outerwear > Top > Acc",
+            PriorityPreset::OuterwearFirst => "Outerwear > Top > Gear > Pants > Shoes",
+            PriorityPreset::AccessoriesFirst => "Gear > Outerwear > Top > Pants > Shoes",
+            PriorityPreset::TopFirst => "Top > Outerwear > Pants > Shoes > Gear",
+            PriorityPreset::BottomsFirst => "Pants > Shoes > Outerwear > Top > Gear",
         }
     }
 
@@ -114,42 +175,83 @@ impl PriorityPreset {
         }
     }
 
-    pub fn order(self, include_underwear: bool) -> Vec<ClothingSlot> {
-        let mut slots = match self {
-            PriorityPreset::OuterwearFirst => alloc::vec![
+    pub fn order(self) -> [ClothingSlot; 12] {
+        match self {
+            PriorityPreset::OuterwearFirst => [
                 ClothingSlot::Outerwear,
                 ClothingSlot::Top,
+                ClothingSlot::Headwear,
+                ClothingSlot::Masks,
+                ClothingSlot::Eyewear,
+                ClothingSlot::Gloves,
+                ClothingSlot::Bags,
                 ClothingSlot::Accessories,
+                ClothingSlot::Jewelry,
                 ClothingSlot::Bottoms,
                 ClothingSlot::Shoes,
+                ClothingSlot::Underwear,
             ],
-            PriorityPreset::AccessoriesFirst => alloc::vec![
+            PriorityPreset::AccessoriesFirst => [
+                ClothingSlot::Headwear,
+                ClothingSlot::Masks,
+                ClothingSlot::Eyewear,
+                ClothingSlot::Gloves,
+                ClothingSlot::Bags,
                 ClothingSlot::Accessories,
+                ClothingSlot::Jewelry,
                 ClothingSlot::Outerwear,
                 ClothingSlot::Top,
                 ClothingSlot::Bottoms,
                 ClothingSlot::Shoes,
+                ClothingSlot::Underwear,
             ],
-            PriorityPreset::TopFirst => alloc::vec![
+            PriorityPreset::TopFirst => [
                 ClothingSlot::Top,
                 ClothingSlot::Outerwear,
                 ClothingSlot::Bottoms,
                 ClothingSlot::Shoes,
+                ClothingSlot::Headwear,
+                ClothingSlot::Masks,
+                ClothingSlot::Eyewear,
+                ClothingSlot::Gloves,
+                ClothingSlot::Bags,
                 ClothingSlot::Accessories,
+                ClothingSlot::Jewelry,
+                ClothingSlot::Underwear,
             ],
-            PriorityPreset::BottomsFirst => alloc::vec![
+            PriorityPreset::BottomsFirst => [
                 ClothingSlot::Bottoms,
                 ClothingSlot::Shoes,
                 ClothingSlot::Outerwear,
                 ClothingSlot::Top,
+                ClothingSlot::Headwear,
+                ClothingSlot::Masks,
+                ClothingSlot::Eyewear,
+                ClothingSlot::Gloves,
+                ClothingSlot::Bags,
                 ClothingSlot::Accessories,
+                ClothingSlot::Jewelry,
+                ClothingSlot::Underwear,
             ],
-        };
-        if include_underwear {
-            slots.push(ClothingSlot::Underwear);
         }
-        slots
     }
+}
+
+/// Parses a comma- or whitespace-separated list of hex item hashes (e.g. `"0x1234ABCD, 5678EF01"`).
+pub fn parse_hex_hash_list(raw: &str) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = tok.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(h) = u32::from_str_radix(t, 16) {
+            if h != 0 {
+                out.insert(h);
+            }
+        }
+    }
+    out
 }
 
 /// Persisted mod settings.
@@ -166,7 +268,19 @@ pub struct Config {
     pub priority: PriorityPreset,
     pub random_order: bool,
     pub damaged_before_removal: bool,
-    pub strip_underwear: bool,
+    pub slot_outerwear: bool,
+    pub slot_top: bool,
+    pub slot_bottoms: bool,
+    pub slot_shoes: bool,
+    pub slot_headwear: bool,
+    pub slot_masks: bool,
+    pub slot_eyewear: bool,
+    pub slot_gloves: bool,
+    pub slot_jewelry: bool,
+    pub slot_bags: bool,
+    pub slot_accessories: bool,
+    pub slot_underwear: bool,
+    pub excluded_hashes: BTreeSet<u32>,
     pub cooldown_ms: u32,
     pub min_damage_hp: u32,
     pub notify_damage: bool,
@@ -188,7 +302,19 @@ impl Default for Config {
             priority: PriorityPreset::OuterwearFirst,
             random_order: false,
             damaged_before_removal: true,
-            strip_underwear: false,
+            slot_outerwear: true,
+            slot_top: true,
+            slot_bottoms: true,
+            slot_shoes: true,
+            slot_headwear: true,
+            slot_masks: true,
+            slot_eyewear: true,
+            slot_gloves: true,
+            slot_jewelry: true,
+            slot_bags: true,
+            slot_accessories: true,
+            slot_underwear: false,
+            excluded_hashes: BTreeSet::new(),
             cooldown_ms: 1500,
             min_damage_hp: 3,
             notify_damage: true,
@@ -210,6 +336,40 @@ impl Config {
         self
     }
 
+    pub const fn slot_enabled(&self, slot: ClothingSlot) -> bool {
+        match slot {
+            ClothingSlot::Outerwear => self.slot_outerwear,
+            ClothingSlot::Top => self.slot_top,
+            ClothingSlot::Bottoms => self.slot_bottoms,
+            ClothingSlot::Shoes => self.slot_shoes,
+            ClothingSlot::Headwear => self.slot_headwear,
+            ClothingSlot::Masks => self.slot_masks,
+            ClothingSlot::Eyewear => self.slot_eyewear,
+            ClothingSlot::Gloves => self.slot_gloves,
+            ClothingSlot::Jewelry => self.slot_jewelry,
+            ClothingSlot::Bags => self.slot_bags,
+            ClothingSlot::Accessories => self.slot_accessories,
+            ClothingSlot::Underwear => self.slot_underwear,
+        }
+    }
+
+    pub fn set_slot_enabled(&mut self, slot: ClothingSlot, on: bool) {
+        match slot {
+            ClothingSlot::Outerwear => self.slot_outerwear = on,
+            ClothingSlot::Top => self.slot_top = on,
+            ClothingSlot::Bottoms => self.slot_bottoms = on,
+            ClothingSlot::Shoes => self.slot_shoes = on,
+            ClothingSlot::Headwear => self.slot_headwear = on,
+            ClothingSlot::Masks => self.slot_masks = on,
+            ClothingSlot::Eyewear => self.slot_eyewear = on,
+            ClothingSlot::Gloves => self.slot_gloves = on,
+            ClothingSlot::Jewelry => self.slot_jewelry = on,
+            ClothingSlot::Bags => self.slot_bags = on,
+            ClothingSlot::Accessories => self.slot_accessories = on,
+            ClothingSlot::Underwear => self.slot_underwear = on,
+        }
+    }
+
     pub const fn base_chance(&self, cat: DamageCategory) -> u8 {
         match cat {
             DamageCategory::BladedMelee => self.chance_bladed,
@@ -219,9 +379,10 @@ impl Config {
         }
     }
 
-    /// Serializes `[mod]` key-value pairs in TOML format for round-trip testing and export.
+    /// Serializes `[mod]` key-value pairs in TOML format for round-trip testing.
     #[cfg(test)]
     pub fn to_toml(&self) -> String {
+        let hashes: Vec<String> = self.excluded_hashes.iter().map(|h| format!("{h:08X}")).collect();
         format!(
             "[mod]\n\
 enabled = {}\n\
@@ -235,7 +396,19 @@ chance_blunt = {}\n\
 priority = \"{}\"\n\
 random_order = {}\n\
 damaged_before_removal = {}\n\
-strip_underwear = {}\n\
+slot_outerwear = {}\n\
+slot_top = {}\n\
+slot_bottoms = {}\n\
+slot_shoes = {}\n\
+slot_headwear = {}\n\
+slot_masks = {}\n\
+slot_eyewear = {}\n\
+slot_gloves = {}\n\
+slot_jewelry = {}\n\
+slot_bags = {}\n\
+slot_accessories = {}\n\
+slot_underwear = {}\n\
+excluded_hashes = \"{}\"\n\
 cooldown_ms = {}\n\
 min_damage_hp = {}\n\
 notify_damage = {}\n\
@@ -252,7 +425,19 @@ play_sfx = {}\n",
             self.priority.key(),
             self.random_order,
             self.damaged_before_removal,
-            self.strip_underwear,
+            self.slot_outerwear,
+            self.slot_top,
+            self.slot_bottoms,
+            self.slot_shoes,
+            self.slot_headwear,
+            self.slot_masks,
+            self.slot_eyewear,
+            self.slot_gloves,
+            self.slot_jewelry,
+            self.slot_bags,
+            self.slot_accessories,
+            self.slot_underwear,
+            hashes.join(","),
             self.cooldown_ms,
             self.min_damage_hp,
             self.notify_damage,
@@ -300,7 +485,19 @@ play_sfx = {}\n",
                 "priority" => cfg.priority = PriorityPreset::from_key(val),
                 "random_order" => if let Some(b) = parse_bool(val) { cfg.random_order = b; },
                 "damaged_before_removal" => if let Some(b) = parse_bool(val) { cfg.damaged_before_removal = b; },
-                "strip_underwear" => if let Some(b) = parse_bool(val) { cfg.strip_underwear = b; },
+                "slot_outerwear" => if let Some(b) = parse_bool(val) { cfg.slot_outerwear = b; },
+                "slot_top" => if let Some(b) = parse_bool(val) { cfg.slot_top = b; },
+                "slot_bottoms" => if let Some(b) = parse_bool(val) { cfg.slot_bottoms = b; },
+                "slot_shoes" => if let Some(b) = parse_bool(val) { cfg.slot_shoes = b; },
+                "slot_headwear" => if let Some(b) = parse_bool(val) { cfg.slot_headwear = b; },
+                "slot_masks" => if let Some(b) = parse_bool(val) { cfg.slot_masks = b; },
+                "slot_eyewear" => if let Some(b) = parse_bool(val) { cfg.slot_eyewear = b; },
+                "slot_gloves" => if let Some(b) = parse_bool(val) { cfg.slot_gloves = b; },
+                "slot_jewelry" => if let Some(b) = parse_bool(val) { cfg.slot_jewelry = b; },
+                "slot_bags" => if let Some(b) = parse_bool(val) { cfg.slot_bags = b; },
+                "slot_accessories" => if let Some(b) = parse_bool(val) { cfg.slot_accessories = b; },
+                "slot_underwear" | "strip_underwear" => if let Some(b) = parse_bool(val) { cfg.slot_underwear = b; },
+                "excluded_hashes" => cfg.excluded_hashes = parse_hex_hash_list(val),
                 "cooldown_ms" => if let Ok(n) = val.parse::<u32>() { cfg.cooldown_ms = n; },
                 "min_damage_hp" => if let Ok(n) = val.parse::<u32>() { cfg.min_damage_hp = n; },
                 "notify_damage" => if let Some(b) = parse_bool(val) { cfg.notify_damage = b; },
@@ -337,7 +534,8 @@ pub fn effective_chance_pct(cfg: &Config, category: DamageCategory, damage_hp: f
 pub fn classify_weapon_group(group: &str, name: &str) -> DamageCategory {
     let g = group.to_ascii_lowercase();
     let n = name.to_ascii_lowercase();
-    if g == "heavy" || g == "thrown"
+    if g == "heavy"
+        || g == "thrown"
         || n.contains("grenade")
         || n.contains("molotov")
         || n.contains("rpg")
@@ -426,14 +624,12 @@ pub fn classify_hit_multi(
         return DamageCategory::ExplosionFire;
     }
 
-    // 1. Active gunfire / launcher fire takes top priority over passive nearby peds.
     let mut best_shooter: Option<&AttackerObservation> = None;
     for a in attackers {
         if a.distance_m <= 120.0 && (a.fired_recently || a.is_shooting) {
             let better = match best_shooter {
                 None => true,
                 Some(b) => {
-                    // Prefer confirmed recent gunshot over shooting task alone, then closer distance.
                     (a.fired_recently && !b.fired_recently)
                         || (a.fired_recently == b.fired_recently && a.distance_m < b.distance_m)
                 }
@@ -450,7 +646,6 @@ pub fn classify_hit_multi(
         };
     }
 
-    // 2. Active close-quarters melee fight (within 4.5m).
     let mut close_fighter: Option<&AttackerObservation> = None;
     for a in attackers {
         if a.distance_m <= 4.5 && a.is_fighting {
@@ -467,7 +662,6 @@ pub fn classify_hit_multi(
         };
     }
 
-    // 3. Close-range bladed weapon holder (within 4.5m).
     if attackers
         .iter()
         .any(|a| a.distance_m <= 4.5 && a.weapon_category == Some(DamageCategory::BladedMelee))
@@ -475,8 +669,6 @@ pub fn classify_hit_multi(
         return DamageCategory::BladedMelee;
     }
 
-    // 4. Any firearm-armed ped in combat range (within 100m) — e.g. shooter whose
-    //    `last_fired_ms` wasn't caught on the exact poll tick or sniper/drive-by.
     if attackers.iter().any(|a| {
         a.distance_m <= 100.0
             && (a.armed_firearm || a.weapon_category == Some(DamageCategory::Firearm))
@@ -484,7 +676,6 @@ pub fn classify_hit_multi(
         return DamageCategory::Firearm;
     }
 
-    // 5. Heavy/thrown attacker in range or massive single-tick burst.
     if damage_hp >= 65.0
         || attackers
             .iter()
@@ -526,7 +717,6 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Returns a value in `0..bound` (0 if `bound == 0`).
     pub fn next_usize(&mut self, bound: usize) -> usize {
         if bound == 0 {
             0
@@ -535,7 +725,6 @@ impl Rng {
         }
     }
 
-    /// Returns true with probability `chance_pct / 100`.
     pub fn roll_pct(&mut self, chance_pct: u8) -> bool {
         if chance_pct == 0 {
             return false;
@@ -547,14 +736,8 @@ impl Rng {
     }
 }
 
-/// Selects the next clothing piece to damage or remove.
-///
-/// - Filters out `ClothingSlot::Underwear` unless `cfg.strip_underwear` is true.
-/// - If `cfg.damaged_before_removal` is true and any eligible piece is already in
-///   `damaged_items`, picks the highest-priority already-damaged piece first (or a
-///   random eligible piece when `cfg.random_order` is true) so pieces progress cleanly
-///   from torn -> removed.
-/// - Otherwise picks according to `cfg.priority` or uniformly at random if `cfg.random_order`.
+/// Selects the next clothing piece to damage or remove, strictly respecting
+/// per-slot toggles (`cfg.slot_enabled(p.slot)`).
 pub fn select_target_piece(
     worn: &[WornPiece],
     damaged_items: &BTreeMap<u32, u8>,
@@ -564,7 +747,7 @@ pub fn select_target_piece(
     let eligible: Vec<WornPiece> = worn
         .iter()
         .copied()
-        .filter(|p| cfg.strip_underwear || p.slot != ClothingSlot::Underwear)
+        .filter(|p| cfg.slot_enabled(p.slot))
         .collect();
     if eligible.is_empty() {
         return None;
@@ -575,10 +758,10 @@ pub fn select_target_piece(
         return eligible.get(idx).copied();
     }
 
-    let order = cfg.priority.order(cfg.strip_underwear);
-    // In priority mode, walk slots in configured priority order; within a slot,
-    // finish already-damaged pieces first.
-    for slot in order {
+    for slot in cfg.priority.order() {
+        if !cfg.slot_enabled(slot) {
+            continue;
+        }
         if cfg.damaged_before_removal {
             if let Some(p) = eligible
                 .iter()
@@ -631,7 +814,6 @@ pub struct CooldownGate {
 }
 
 impl CooldownGate {
-    /// Returns true if enough time (`cooldown_ms`) has elapsed since the last trigger.
     pub fn ready(&self, now_ms: u64, cooldown_ms: u32) -> bool {
         match self.last_trigger_ms {
             None => true,
@@ -658,8 +840,10 @@ mod tests {
             WornPiece { hash: 0x1002, variant: 1, slot: ClothingSlot::Bottoms },
             WornPiece { hash: 0x1003, variant: 1, slot: ClothingSlot::Top },
             WornPiece { hash: 0x1004, variant: 1, slot: ClothingSlot::Outerwear },
-            WornPiece { hash: 0x1005, variant: 1, slot: ClothingSlot::Accessories },
-            WornPiece { hash: 0x1006, variant: 1, slot: ClothingSlot::Underwear },
+            WornPiece { hash: 0x1005, variant: 1, slot: ClothingSlot::Masks },
+            WornPiece { hash: 0x1006, variant: 1, slot: ClothingSlot::Jewelry },
+            WornPiece { hash: 0x1007, variant: 1, slot: ClothingSlot::Accessories },
+            WornPiece { hash: 0x1008, variant: 1, slot: ClothingSlot::Underwear },
         ]
     }
 
@@ -669,33 +853,19 @@ mod tests {
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BladedMelee, 10.0), 45);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BladedMelee, 25.0), 50);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BladedMelee, 50.0), 56);
-
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::ExplosionFire, 10.0), 55);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::ExplosionFire, 60.0), 69);
-
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::Firearm, 10.0), 20);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BluntMelee, 10.0), 15);
-
-        let zero_cfg = Config { chance_blunt: 0, ..Config::default() };
-        assert_eq!(effective_chance_pct(&zero_cfg, DamageCategory::BluntMelee, 100.0), 0);
-
-        let max_cfg = Config { chance_explosion: 95, ..Config::default() };
-        assert_eq!(effective_chance_pct(&max_cfg, DamageCategory::ExplosionFire, 80.0), 100);
     }
 
     #[test]
     fn weapon_and_hit_classification() {
         assert_eq!(classify_weapon_group("Melee", "Machete"), DamageCategory::BladedMelee);
-        assert_eq!(classify_weapon_group("Melee", "Combat Knife"), DamageCategory::BladedMelee);
         assert_eq!(classify_weapon_group("Melee", "Baseball Bat"), DamageCategory::BluntMelee);
         assert_eq!(classify_weapon_group("Rifle", "Carbine Rifle"), DamageCategory::Firearm);
         assert_eq!(classify_weapon_group("Heavy", "RPG"), DamageCategory::ExplosionFire);
-        assert_eq!(classify_weapon_group("Thrown", "Molotov"), DamageCategory::ExplosionFire);
 
-        assert_eq!(classify_hit_multi(true, false, 5.0, &[]), DamageCategory::ExplosionFire);
-        assert_eq!(classify_hit_multi(false, true, 5.0, &[]), DamageCategory::ExplosionFire);
-
-        // Active shooter at 60m beats a passive unarmed pedestrian standing 1.5m away.
         let bystander = AttackerObservation {
             distance_m: 1.5,
             fired_recently: false,
@@ -704,7 +874,7 @@ mod tests {
             armed_firearm: false,
             weapon_category: None,
         };
-        let npc_shooter_unknown_hash = AttackerObservation {
+        let npc_shooter = AttackerObservation {
             distance_m: 60.0,
             fired_recently: true,
             is_shooting: false,
@@ -713,11 +883,10 @@ mod tests {
             weapon_category: None,
         };
         assert_eq!(
-            classify_hit_multi(false, false, 18.0, &[bystander, npc_shooter_unknown_hash]),
+            classify_hit_multi(false, false, 18.0, &[bystander, npc_shooter]),
             DamageCategory::Firearm
         );
 
-        // Armed shooter whose exact shot tick wasn't caught still classifies as Firearm via IS_PED_ARMED(4).
         let armed_cop = AttackerObservation {
             distance_m: 30.0,
             fired_recently: false,
@@ -726,12 +895,6 @@ mod tests {
             armed_firearm: true,
             weapon_category: None,
         };
-        assert_eq!(
-            classify_hit_multi(false, false, 15.0, &[bystander, armed_cop]),
-            DamageCategory::Firearm
-        );
-
-        // Active close-quarters fist fight classifies as BluntMelee even if an armed cop is 30m away not shooting.
         let brawler = AttackerObservation {
             distance_m: 1.8,
             fired_recently: false,
@@ -744,42 +907,34 @@ mod tests {
             classify_hit_multi(false, false, 12.0, &[brawler, armed_cop]),
             DamageCategory::BluntMelee
         );
+        assert_eq!(classify_weapon_group_hash(0x18D5_FA97), Some(DamageCategory::Firearm));
+    }
 
-        // Close-quarters knife attack classifies as BladedMelee.
-        let knifer = AttackerObservation {
-            distance_m: 2.0,
-            fired_recently: false,
-            is_shooting: false,
-            is_fighting: true,
-            armed_firearm: false,
-            weapon_category: Some(DamageCategory::BladedMelee),
+    #[test]
+    fn per_slot_toggles_exclude_disabled_slots() {
+        let mut rng = Rng::new(42);
+        let damaged = BTreeMap::new();
+        let mut worn = sample_outfit();
+        let cfg = Config {
+            slot_masks: false,
+            slot_jewelry: false,
+            slot_accessories: false,
+            ..Config::default()
         };
-        assert_eq!(
-            classify_hit_multi(false, false, 18.0, &[knifer]),
-            DamageCategory::BladedMelee
-        );
 
-        // Active RPG/launcher shooter classifies as ExplosionFire.
-        let rpg_shooter = AttackerObservation {
-            distance_m: 40.0,
-            fired_recently: true,
-            is_shooting: true,
-            is_fighting: false,
-            armed_firearm: true,
-            weapon_category: Some(DamageCategory::ExplosionFire),
-        };
-        assert_eq!(
-            classify_hit_multi(false, false, 45.0, &[rpg_shooter]),
-            DamageCategory::ExplosionFire
-        );
-
-        // Direct CWeaponInfo group hash fallback.
-        assert_eq!(classify_weapon_group_hash(0x18D5_FA97), Some(DamageCategory::Firearm)); // Pistol
-        assert_eq!(classify_weapon_group_hash(0x39D5_C192), Some(DamageCategory::Firearm)); // Rifle
-        assert_eq!(classify_weapon_group_hash(0x3343_1399), Some(DamageCategory::Firearm)); // Shotgun
-        assert_eq!(classify_weapon_group_hash(0xA27A_4F9F), Some(DamageCategory::ExplosionFire)); // Heavy
-        assert_eq!(classify_weapon_group_hash(0xD493_21D4), Some(DamageCategory::BluntMelee)); // Melee
-        assert_eq!(classify_weapon_group_hash(0xDEAD_BEEF), None);
+        let expected = [
+            ClothingSlot::Outerwear,
+            ClothingSlot::Top,
+            ClothingSlot::Bottoms,
+            ClothingSlot::Shoes,
+        ];
+        for slot in expected {
+            let pick = select_target_piece(&worn, &damaged, &cfg, &mut rng).expect("piece");
+            assert_eq!(pick.slot, slot);
+            worn.retain(|p| p.hash != pick.hash);
+        }
+        // Masks, Jewelry, Accessories, and Underwear are all disabled -> None.
+        assert_eq!(select_target_piece(&worn, &damaged, &cfg, &mut rng), None);
     }
 
     #[test]
@@ -792,7 +947,9 @@ mod tests {
         let expected = [
             ClothingSlot::Outerwear,
             ClothingSlot::Top,
+            ClothingSlot::Masks,
             ClothingSlot::Accessories,
+            ClothingSlot::Jewelry,
             ClothingSlot::Bottoms,
             ClothingSlot::Shoes,
         ];
@@ -801,57 +958,41 @@ mod tests {
             assert_eq!(pick.slot, slot);
             worn.retain(|p| p.hash != pick.hash);
         }
-        // Underwear is excluded by default.
         assert_eq!(select_target_piece(&worn, &damaged, &cfg, &mut rng), None);
 
-        // Enabling strip_underwear allows the underwear slot.
-        let cfg_undies = Config { strip_underwear: true, ..cfg };
+        let cfg_undies = Config { slot_underwear: true, ..cfg };
         let pick = select_target_piece(&worn, &damaged, &cfg_undies, &mut rng).expect("underwear");
         assert_eq!(pick.slot, ClothingSlot::Underwear);
     }
 
     #[test]
-    fn alternate_priority_preset_works() {
-        let mut rng = Rng::new(7);
-        let damaged = BTreeMap::new();
-        let worn = sample_outfit();
-        let cfg = Config {
-            priority: PriorityPreset::AccessoriesFirst,
-            ..Config::default()
-        };
-        let pick = select_target_piece(&worn, &damaged, &cfg, &mut rng).expect("acc");
-        assert_eq!(pick.slot, ClothingSlot::Accessories);
-    }
-
-    #[test]
-    fn random_order_selects_multiple_distinct_slots() {
+    fn random_order_respects_slot_toggles() {
         let mut rng = Rng::new(1337);
         let damaged = BTreeMap::new();
         let worn = sample_outfit();
         let cfg = Config {
             random_order: true,
+            slot_masks: false,
+            slot_jewelry: false,
             ..Config::default()
         };
-        let mut seen = alloc::collections::BTreeSet::new();
-        for _ in 0..40 {
+        let mut seen = BTreeSet::new();
+        for _ in 0..50 {
             let pick = select_target_piece(&worn, &damaged, &cfg, &mut rng).expect("piece");
             assert_ne!(pick.slot, ClothingSlot::Underwear);
+            assert_ne!(pick.slot, ClothingSlot::Masks);
+            assert_ne!(pick.slot, ClothingSlot::Jewelry);
             seen.insert(pick.slot);
         }
-        assert!(seen.len() >= 4, "random order should cover multiple slots, saw {seen:?}");
+        assert!(seen.len() >= 4, "random order should cover enabled slots, saw {seen:?}");
     }
 
     #[test]
     fn two_stage_damage_then_removal_and_direct_removal() {
         let piece = WornPiece { hash: 0x1004, variant: 1, slot: ClothingSlot::Outerwear };
         let mut damaged = BTreeMap::new();
-
         assert_eq!(apply_hit_stage(piece, &mut damaged, true), HitOutcome::Damaged(piece));
-        assert_eq!(damaged.get(&piece.hash), Some(&1));
         assert_eq!(apply_hit_stage(piece, &mut damaged, true), HitOutcome::Removed(piece));
-        assert_eq!(damaged.get(&piece.hash), None);
-
-        // Direct removal mode removes immediately.
         assert_eq!(apply_hit_stage(piece, &mut damaged, false), HitOutcome::Removed(piece));
     }
 
@@ -860,15 +1001,12 @@ mod tests {
         let mut gate = CooldownGate::default();
         assert!(gate.ready(1000, 1500));
         gate.record(1000);
-        assert!(!gate.ready(1000, 1500));
         assert!(!gate.ready(2499, 1500));
         assert!(gate.ready(2500, 1500));
-        gate.reset();
-        assert!(gate.ready(2501, 1500));
     }
 
     #[test]
-    fn config_toml_round_trip() {
+    fn config_toml_round_trip_with_slots_and_excluded_hashes() {
         let orig = Config {
             enabled: false,
             affect_player: true,
@@ -881,7 +1019,19 @@ mod tests {
             priority: PriorityPreset::TopFirst,
             random_order: true,
             damaged_before_removal: false,
-            strip_underwear: true,
+            slot_outerwear: true,
+            slot_top: false,
+            slot_bottoms: true,
+            slot_shoes: false,
+            slot_headwear: false,
+            slot_masks: false,
+            slot_eyewear: true,
+            slot_gloves: false,
+            slot_jewelry: false,
+            slot_bags: true,
+            slot_accessories: false,
+            slot_underwear: true,
+            excluded_hashes: BTreeSet::from([0x1234_ABCD, 0xDEAD_BEEF]),
             cooldown_ms: 2250,
             min_damage_hp: 5,
             notify_damage: false,

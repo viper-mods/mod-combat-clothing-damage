@@ -1,22 +1,29 @@
 //! Safe, read-only classification of GTA VI clothing item hashes into
-//! removable [`ClothingSlot`] categories.
+//! granular removable [`ClothingSlot`] categories.
 //!
 //! Reads the game's verified clothing piece and kind tables (same verified
 //! sites used by Appearance Menu) with OS-checked memory reads and strict
-//! exclusion of all `kept`/body/hair/skin/tattoo/makeup/piercing/nail kinds so
-//! combat clothing damage never strips body parts or fights external outfit
-//! menus (Appearance Menu, Modmee, Outfit Tools, VISF, CBBE).
+//! exclusion of:
+//! - all `kept`/body/hair/skin/tattoo/makeup/wound/body-shape kinds,
+//! - all piercings, nails, pins, tags, tapes, patches, medical, hair accessories,
+//!   specialcase, fitted, and preset kinds (used as anchor/technical slots),
+//! - all custom/cloned piece hashes registered by Appearance Menu (`mods\viper_appearance_menu\pieces.txt`),
+//! - any additional user/mod-configured `excluded_hashes`.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use crate::config::ClothingSlot;
 
-// Verified GTA VI clothing kind hashes (from RAGE9 clothing kind table).
+// Outerwear / Jackets
 const KIND_JACKETS: u32 = 0xB82D_0DBA;
 const KIND_GILETS: u32 = 0xAC64_1C9A;
 const KIND_HOODIES: u32 = 0x70D4_BE6A;
 const KIND_SWEATSHIRTS: u32 = 0x690F_FEE0;
+const KIND_VESTS: u32 = 0x485E_E834;
+const KIND_COATS: u32 = 0xE06D_30CE;
+const KIND_CAPE: u32 = 0xD26C_92CC;
 
+// Tops / Shirts / Full-body
 const KIND_SHIRTS: u32 = 0x1B3E_549C;
 const KIND_TSHIRTS: u32 = 0xB717_4333;
 const KIND_TSHIRT: u32 = 0xC2F6_269A;
@@ -25,48 +32,129 @@ const KIND_BASETOPS: u32 = 0x3459_6CE1;
 const KIND_BODICE: u32 = 0x96B7_9275;
 const KIND_DRESS: u32 = 0xE067_789F;
 const KIND_FULLBODY: u32 = 0xAC82_AD6B;
+const KIND_BODYSUIT: u32 = 0x9088_52AF;
 const KIND_COSTUME: u32 = 0x596D_BAB8;
 const KIND_SWIMSUIT: u32 = 0x1FA3_2872;
+const KIND_APRONS: u32 = 0x76F0_E272;
 const KIND_TOWEL: u32 = 0x93D8_D754;
 
+// Headwear / Hats
 const KIND_HATS: u32 = 0x9925_C067;
 const KIND_HELMETS: u32 = 0x119F_1244;
 const KIND_BANDANAS: u32 = 0xB8F8_D0AE;
+const KIND_WIGS: u32 = 0x50FA_3613;
+
+// Masks / Face wear
+const KIND_MASKS: u32 = 0x7505_EF42;
+const KIND_WRAPS: u32 = 0xBF71_8B3A;
+
+// Eyewear / Glasses
 const KIND_SHADES: u32 = 0xD49A_5421;
 const KIND_SPECS: u32 = 0xAA76_2282;
 const KIND_GOGGLES: u32 = 0x7A4C_DFC3;
-const KIND_MASKS: u32 = 0x7505_EF42;
-const KIND_WRAPS: u32 = 0xBF71_8B3A;
-const KIND_HEADPHONES: u32 = 0xBCC9_A791;
+
+// Gloves
 const KIND_GLOVES: u32 = 0xEABE_0032;
+
+// Jewelry
 const KIND_WATCHES: u32 = 0x7FE8_4E9E;
 const KIND_BRACELETS: u32 = 0xE42F_A6F7;
 const KIND_BRACELETLEFT: u32 = 0x192E_2C0B;
 const KIND_NECKLACES: u32 = 0x284F_1925;
 const KIND_RINGS: u32 = 0x7939_AA29;
+const KIND_BODYCHAINS: u32 = 0x30A1_9102;
+const KIND_ANKLETS: u32 = 0xC612_EE21;
 
+// Bags
+const KIND_BACKPACKS: u32 = 0xA0D2_7180;
+const KIND_LOOT_BAG: u32 = 0x9EE0_C21A;
+const KIND_LOOT_PARACHUTE: u32 = 0x5138_5A91;
+const KIND_BAGSTRAPS: u32 = 0x36F7_8B53;
+
+// Accessories / Gear
+const KIND_HEADPHONES: u32 = 0xBCC9_A791;
+const KIND_BELTBUCKLES: u32 = 0x2BBA_24D3;
+const KIND_BELTATTACHMENTS: u32 = 0xCB93_90D3;
+const KIND_NECKWEAR: u32 = 0x5FC2_9285;
+const KIND_SUSPENDERS: u32 = 0x877A_2CF7;
+const KIND_HOLSTERSLEG: u32 = 0xE193_801E;
+const KIND_HOLSTERSSHOULDER: u32 = 0x9BD3_32FB;
+const KIND_SLINGS: u32 = 0xBC87_A0F7;
+const KIND_GUNSTRAPS: u32 = 0xE6D5_B700;
+const KIND_LIGHTS: u32 = 0xA478_703E;
+const KIND_CAMERA: u32 = 0x2558_4DB6;
+const KIND_BADGES: u32 = 0x3F7F_3587;
+
+// Bottoms / Pants
 const KIND_PANTS: u32 = 0x1D4C_528A;
 const KIND_SHORTS: u32 = 0x9173_11A8;
 const KIND_SKIRTS: u32 = 0xA0E3_AB7F;
 const KIND_BASEBOTTOMS: u32 = 0x4E34_7DC1;
 
+// Shoes / Footwear
 const KIND_SHOES: u32 = 0xD7C6_BADD;
 const KIND_BOOTS: u32 = 0x777E_C6EF;
 const KIND_SOCKS: u32 = 0x7B42_0F92;
 
+// Underwear (OFF by default)
 const KIND_BRAS: u32 = 0xA997_270C;
 const KIND_LINGERIE: u32 = 0xB26E_035D;
 const KIND_UNDIES: u32 = 0x768B_C00A;
 
+/// Permanently excluded anchor/technical/identity kind hashes (never damaged or stripped).
+pub const fn is_permanently_excluded_kind(kind_hash: u32) -> bool {
+    matches!(
+        kind_hash,
+        // Anchor / proxy / technical accessory kinds (used by Outfit Tools / Appearance Menu / body frameworks)
+        0xF833_735A // pins
+        | 0xF964_BFB7 // tags
+        | 0xB448_9362 // tapes
+        | 0x5374_A87E // patches
+        | 0xA618_C5C9 // medical
+        | 0x5438_003C // hairaccs
+        | 0xD3B8_0D0F // specialcase
+        | 0xB0BE_5649 // fitted
+        | 0xD8A1_F180 // glassesposition
+        | 0xF987_293B // hatpresets
+        | 0x005C_3AC7 // hoodiepresets
+        | 0x7689_01BC // hempresets
+        | 0xEC4B_0EE5 // garmentlayerpresets
+        | 0xEE2D_EA2B // collarsizepresets
+        | 0xA445_64F4 // heelpresets
+        | 0xBF71_443E // hairpresets
+        // Piercings (frequently used as invisible body/outfit anchors)
+        | 0x1B2A_E76C // piercings
+        | 0x8009_30D2 // bodypiercings
+        | 0xCC22_98F7 // piercinginvearlobes
+        | 0x3F69_BB8E // piercinginvupearlt
+        | 0x93D0_787E // piercinginvupearrt
+        | 0x0F32_7CC6 // piercinginvlip
+        | 0xDF1E_409B // piercinginvnose
+        | 0x5C24_26FA // piercinginvbrowrt
+        | 0xC003_799B // piercinginvbrowlt
+        // Core body parts
+        | 0x378A_D10C // heads
+        | 0x3817_131D // bodyuppers
+        | 0x4492_5BFD // bodylowers
+    )
+}
+
 /// Maps a GTA VI clothing kind hash + `kept` (body/identity) flag to a removable
 /// [`ClothingSlot`]. Returns `None` for any body part, hair, skin, tattoo, makeup,
-/// piercing, nail, or unknown kind.
+/// piercing, nail, anchor/technical kind, or unknown kind.
 pub const fn slot_for_kind(kind_hash: u32, kept: bool) -> Option<ClothingSlot> {
-    if kept {
+    if kept || is_permanently_excluded_kind(kind_hash) {
         return None;
     }
     match kind_hash {
-        KIND_JACKETS | KIND_GILETS | KIND_HOODIES | KIND_SWEATSHIRTS => Some(ClothingSlot::Outerwear),
+        KIND_JACKETS
+        | KIND_GILETS
+        | KIND_HOODIES
+        | KIND_SWEATSHIRTS
+        | KIND_VESTS
+        | KIND_COATS
+        | KIND_CAPE => Some(ClothingSlot::Outerwear),
+
         KIND_SHIRTS
         | KIND_TSHIRTS
         | KIND_TSHIRT
@@ -75,53 +163,105 @@ pub const fn slot_for_kind(kind_hash: u32, kept: bool) -> Option<ClothingSlot> {
         | KIND_BODICE
         | KIND_DRESS
         | KIND_FULLBODY
+        | KIND_BODYSUIT
         | KIND_COSTUME
         | KIND_SWIMSUIT
+        | KIND_APRONS
         | KIND_TOWEL => Some(ClothingSlot::Top),
-        KIND_HATS
-        | KIND_HELMETS
-        | KIND_BANDANAS
-        | KIND_SHADES
-        | KIND_SPECS
-        | KIND_GOGGLES
-        | KIND_MASKS
-        | KIND_WRAPS
-        | KIND_HEADPHONES
-        | KIND_GLOVES
-        | KIND_WATCHES
+
+        KIND_HATS | KIND_HELMETS | KIND_BANDANAS | KIND_WIGS => Some(ClothingSlot::Headwear),
+
+        KIND_MASKS | KIND_WRAPS => Some(ClothingSlot::Masks),
+
+        KIND_SHADES | KIND_SPECS | KIND_GOGGLES => Some(ClothingSlot::Eyewear),
+
+        KIND_GLOVES => Some(ClothingSlot::Gloves),
+
+        KIND_WATCHES
         | KIND_BRACELETS
         | KIND_BRACELETLEFT
         | KIND_NECKLACES
-        | KIND_RINGS => Some(ClothingSlot::Accessories),
+        | KIND_RINGS
+        | KIND_BODYCHAINS
+        | KIND_ANKLETS => Some(ClothingSlot::Jewelry),
+
+        KIND_BACKPACKS | KIND_LOOT_BAG | KIND_LOOT_PARACHUTE | KIND_BAGSTRAPS => {
+            Some(ClothingSlot::Bags)
+        }
+
+        KIND_HEADPHONES
+        | KIND_BELTBUCKLES
+        | KIND_BELTATTACHMENTS
+        | KIND_NECKWEAR
+        | KIND_SUSPENDERS
+        | KIND_HOLSTERSLEG
+        | KIND_HOLSTERSSHOULDER
+        | KIND_SLINGS
+        | KIND_GUNSTRAPS
+        | KIND_LIGHTS
+        | KIND_CAMERA
+        | KIND_BADGES => Some(ClothingSlot::Accessories),
+
         KIND_PANTS | KIND_SHORTS | KIND_SKIRTS | KIND_BASEBOTTOMS => Some(ClothingSlot::Bottoms),
+
         KIND_SHOES | KIND_BOOTS | KIND_SOCKS => Some(ClothingSlot::Shoes),
+
         KIND_BRAS | KIND_LINGERIE | KIND_UNDIES => Some(ClothingSlot::Underwear),
+
         _ => None,
     }
 }
 
-/// Cached mapping of removable clothing item hash -> [`ClothingSlot`].
+/// Parses `mods\viper_appearance_menu\pieces.txt` (`<custom_hash> <base_hash>` per line)
+/// and returns all custom/cloned piece hashes so they are permanently protected.
+pub fn parse_appearance_menu_pieces(text: &str) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        let mut iter = line
+            .split_whitespace()
+            .filter_map(|tok| u32::from_str_radix(tok.trim_start_matches("0x").trim_start_matches("0X"), 16).ok());
+        if let Some(custom_hash) = iter.next() {
+            if custom_hash != 0 {
+                out.insert(custom_hash);
+            }
+        }
+    }
+    out
+}
+
+/// Cached mapping of removable clothing item hash -> [`ClothingSlot`],
+/// plus permanently excluded anchor/custom piece hashes.
 #[derive(Default)]
 pub struct ClothingIndex {
     slots: BTreeMap<u32, ClothingSlot>,
+    protected_hashes: BTreeSet<u32>,
     loaded: bool,
 }
 
 impl ClothingIndex {
-    pub fn slot_of(&self, item_hash: u32) -> Option<ClothingSlot> {
+    pub fn slot_of(&self, item_hash: u32, extra_excluded: &BTreeSet<u32>) -> Option<ClothingSlot> {
+        if self.protected_hashes.contains(&item_hash) || extra_excluded.contains(&item_hash) {
+            return None;
+        }
         self.slots.get(&item_hash).copied()
     }
 
-    /// Reads the game's clothing piece & kind tables once. Safe no-op if signatures
-    /// do not match or memory isn't ready yet.
+    /// Reads the game's clothing piece & kind tables once and loads any Appearance Menu
+    /// custom/anchor pieces from `mods\viper_appearance_menu\pieces.txt`.
     #[cfg(not(test))]
     pub fn ensure_loaded(&mut self) -> bool {
         if self.loaded {
             return true;
         }
         if let Some(map) = read_game_clothing_slots() {
-            viper::log!("combat-clothing-damage: indexed {} removable clothing items", map.len());
+            let protected = read_appearance_menu_protected_hashes();
+            viper::log!(
+                "combat-clothing-damage: indexed {} removable clothing items ({} protected custom/anchor hashes)",
+                map.len(),
+                protected.len()
+            );
             self.slots = map;
+            self.protected_hashes = protected;
             self.loaded = true;
             return true;
         }
@@ -131,6 +271,19 @@ impl ClothingIndex {
     #[cfg(test)]
     pub fn ensure_loaded(&mut self) -> bool {
         self.loaded
+    }
+}
+
+#[cfg(not(test))]
+fn read_appearance_menu_protected_hashes() -> BTreeSet<u32> {
+    use alloc::string::String;
+    use viper_rt::sys;
+
+    let dir = sys::exe_dir();
+    let path = sys::WidePath::join(&[&dir], "mods\\viper_appearance_menu\\pieces.txt");
+    match sys::read_file(&path, 1 << 16) {
+        Some(bytes) => parse_appearance_menu_pieces(&String::from_utf8_lossy(&bytes)),
+        None => BTreeSet::new(),
     }
 }
 
@@ -284,20 +437,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slot_classification_excludes_body_and_unknown_kinds() {
+    fn slot_classification_granular_and_excludes_body_and_anchors() {
         assert_eq!(slot_for_kind(KIND_JACKETS, false), Some(ClothingSlot::Outerwear));
+        assert_eq!(slot_for_kind(KIND_COATS, false), Some(ClothingSlot::Outerwear));
         assert_eq!(slot_for_kind(KIND_SHIRTS, false), Some(ClothingSlot::Top));
-        assert_eq!(slot_for_kind(KIND_HATS, false), Some(ClothingSlot::Accessories));
+        assert_eq!(slot_for_kind(KIND_HATS, false), Some(ClothingSlot::Headwear));
+        assert_eq!(slot_for_kind(KIND_MASKS, false), Some(ClothingSlot::Masks));
+        assert_eq!(slot_for_kind(KIND_SHADES, false), Some(ClothingSlot::Eyewear));
+        assert_eq!(slot_for_kind(KIND_GLOVES, false), Some(ClothingSlot::Gloves));
+        assert_eq!(slot_for_kind(KIND_NECKLACES, false), Some(ClothingSlot::Jewelry));
+        assert_eq!(slot_for_kind(KIND_BACKPACKS, false), Some(ClothingSlot::Bags));
+        assert_eq!(slot_for_kind(KIND_HEADPHONES, false), Some(ClothingSlot::Accessories));
         assert_eq!(slot_for_kind(KIND_PANTS, false), Some(ClothingSlot::Bottoms));
         assert_eq!(slot_for_kind(KIND_SHOES, false), Some(ClothingSlot::Shoes));
         assert_eq!(slot_for_kind(KIND_UNDIES, false), Some(ClothingSlot::Underwear));
 
         // Kept / body items are ALWAYS excluded even if hash matched.
         assert_eq!(slot_for_kind(KIND_JACKETS, true), None);
-        // Heads / body uppers / hair / piercings / unknown hashes are excluded.
+        // Anchor / technical / identity kinds are permanently excluded.
+        assert_eq!(slot_for_kind(0xF833_735A, false), None); // pins
+        assert_eq!(slot_for_kind(0xF964_BFB7, false), None); // tags
+        assert_eq!(slot_for_kind(0xB448_9362, false), None); // tapes
+        assert_eq!(slot_for_kind(0x5374_A87E, false), None); // patches
+        assert_eq!(slot_for_kind(0xA618_C5C9, false), None); // medical
+        assert_eq!(slot_for_kind(0x5438_003C, false), None); // hairaccs
+        assert_eq!(slot_for_kind(0x1B2A_E76C, false), None); // piercings
+        assert_eq!(slot_for_kind(0xCC22_98F7, false), None); // piercinginvearlobes
         assert_eq!(slot_for_kind(0x378A_D10C, false), None); // heads
         assert_eq!(slot_for_kind(0x3817_131D, false), None); // bodyuppers
-        assert_eq!(slot_for_kind(0x1B2A_E76C, false), None); // piercings
         assert_eq!(slot_for_kind(0xDEAD_BEEF, false), None);
+    }
+
+    #[test]
+    fn appearance_menu_custom_pieces_are_permanently_protected() {
+        let txt = "AABBCCDD 11223344\n0xDEADBEEF 55667788\n# comment\n";
+        let protected = parse_appearance_menu_pieces(txt);
+        assert!(protected.contains(&0xAABB_CCDD));
+        assert!(protected.contains(&0xDEAD_BEEF));
+        assert!(!protected.contains(&0x1122_3344));
+
+        let mut idx = ClothingIndex::default();
+        idx.slots.insert(0xAABB_CCDD, ClothingSlot::Accessories);
+        idx.slots.insert(0x1122_3344, ClothingSlot::Top);
+        idx.protected_hashes = protected;
+
+        let extra = BTreeSet::from([0x1122_3344]);
+        assert_eq!(idx.slot_of(0xAABB_CCDD, &BTreeSet::new()), None);
+        assert_eq!(idx.slot_of(0x1122_3344, &BTreeSet::new()), Some(ClothingSlot::Top));
+        assert_eq!(idx.slot_of(0x1122_3344, &extra), None);
     }
 }
