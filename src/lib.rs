@@ -623,6 +623,7 @@ impl State {
     ) -> Option<Item> {
         let model = ped.entity().model().ok()?;
         let is_female = ped_adult_gender(model)?;
+        self.catalog.ensure_anatomical_loaded();
         match stripped_slot {
             ClothingSlot::Top => {
                 if current_items

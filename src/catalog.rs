@@ -312,6 +312,7 @@ pub struct ClothingIndex {
     kinds: BTreeMap<u32, bool>,
     protected_hashes: BTreeSet<u32>,
     pub anatomical: AnatomicalPool,
+    anatomical_loaded: bool,
     loaded: bool,
 }
 
@@ -342,33 +343,53 @@ impl ClothingIndex {
         None
     }
 
-    /// Reads the game's clothing piece & kind tables once and loads any Appearance Menu
-    /// custom/anchor pieces from `mods\viper_appearance_menu\pieces.txt`.
+    /// Reads the game's clothing piece & kind tables once (exact minimal 2-site startup:
+    /// `PIECES` + `KINDS` only — zero `NAMES`/`VARIANTS`/`ARCHETYPE` reads at startup!)
+    /// and loads any Appearance Menu custom/anchor pieces from `mods\viper_appearance_menu\pieces.txt`.
     #[cfg(not(test))]
     pub fn ensure_loaded(&mut self) -> bool {
         if self.loaded {
             return true;
         }
-        if let Some((kinds, map, anatomical)) = game_tables::read_game_clothing_slots() {
+        if let Some((kinds, map)) = game_tables::read_game_clothing_slots() {
             let protected = read_appearance_menu_protected_hashes();
             viper::log!(
-                "combat-clothing-damage: indexed {} removable items ({} kinds, {} protected hashes, anatomical F:{}/{} M:{}/{})",
+                "combat-clothing-damage: indexed {} removable items ({} kinds, {} protected hashes)",
                 map.len(),
                 kinds.len(),
                 protected.len(),
-                anatomical.female_nipples.len(),
-                anatomical.female_genitals.len(),
-                anatomical.male_nipples.len(),
-                anatomical.male_genitals.len(),
             );
             self.kinds = kinds;
             self.slots = map.into_iter().map(|(h, s)| (h, Some(s))).collect();
             self.protected_hashes = protected;
-            self.anatomical = anatomical;
             self.loaded = true;
             return true;
         }
         false
+    }
+
+    /// Lazily populates `anatomical` ONLY when `npc_anatomical_details` is enabled and needed.
+    #[cfg(not(test))]
+    pub fn ensure_anatomical_loaded(&mut self) {
+        if self.anatomical_loaded || !self.loaded {
+            return;
+        }
+        self.anatomical_loaded = true;
+        if let Some(pool) = game_tables::read_anatomical_pool(&self.kinds) {
+            viper::log!(
+                "combat-clothing-damage: loaded native anatomical pool F:{}/{} M:{}/{}",
+                pool.female_nipples.len(),
+                pool.female_genitals.len(),
+                pool.male_nipples.len(),
+                pool.male_genitals.len(),
+            );
+            self.anatomical = pool;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ensure_anatomical_loaded(&mut self) {
+        self.anatomical_loaded = true;
     }
 
     #[cfg(test)]
@@ -443,12 +464,13 @@ mod game_tables {
     const ADULT_RIGS: [u32; 4] = [0xB0EC_E884, 0x3AB4_ABB3, 0xDF83_B9AF, 0xB8BD_4666];
     const TEMPLATES: [u32; 2] = [0x8D68_149D, 0xDC0F_0754];
 
-    /// Verified `mov reg, [rip+table]` instruction sites for `PIECES`, `KINDS`, `NAMES`.
-    const SITES: [(u32, [u8; 7]); 3] = [
+    /// Verified `mov reg, [rip+table]` instruction sites for `PIECES` & `KINDS` (minimal startup).
+    const SITES: [(u32, [u8; 7]); 2] = [
         (0x03E4_6589, [0x48, 0x8b, 0x35, 0x30, 0x01, 0xd1, 0x06]),
         (0x011D_6061, [0x0f, 0xb7, 0x15, 0x98, 0x07, 0x98, 0x09]),
-        (0x041A_8CA2, [0x48, 0x8b, 0x0d, 0x67, 0x60, 0x85, 0x05]),
     ];
+    /// Verified `mov reg, [rip+NAMES]` site (checked lazily only if `npc_anatomical_details` is enabled).
+    const NAMES_SITE: (u32, [u8; 7]) = (0x041A_8CA2, [0x48, 0x8b, 0x0d, 0x67, 0x60, 0x85, 0x05]);
 
     #[derive(Default)]
     struct Mem {
@@ -691,7 +713,7 @@ mod game_tables {
         None
     }
 
-    pub fn read_game_clothing_slots() -> Option<(BTreeMap<u32, bool>, BTreeMap<u32, ClothingSlot>, AnatomicalPool)> {
+    pub fn read_game_clothing_slots() -> Option<(BTreeMap<u32, bool>, BTreeMap<u32, ClothingSlot>)> {
         let mut m = Mem::default();
         if !sites_match(&mut m) {
             return None;
@@ -699,19 +721,28 @@ mod game_tables {
         let kinds = read_kinds(&mut m)?;
         let pieces = read_pieces(&mut m)?;
         let mut out = BTreeMap::new();
-        let mut anatomical = AnatomicalPool::default();
-
         for (&hash, &rec) in &pieces {
             let kind = kind_of(&mut m, &pieces, rec);
             let kept = kinds.get(&kind).copied().unwrap_or(true);
             if let Some(slot) = slot_for_kind(kind, kept) {
                 out.insert(hash, slot);
-                continue;
             }
-            // Collect native adult anatomical detail pieces (O(1) name probe only for these few pieces).
+        }
+        (!out.is_empty()).then_some((kinds, out))
+    }
+
+    pub fn read_anatomical_pool(_kinds: &BTreeMap<u32, bool>) -> Option<AnatomicalPool> {
+        let mut m = Mem::default();
+        if !sites_match(&mut m) || m.get::<[u8; 7]>(game_addr(NAMES_SITE.0)) != Some(NAMES_SITE.1) {
+            return None;
+        }
+        let pieces = read_pieces(&mut m)?;
+        let mut anatomical = AnatomicalPool::default();
+        for (&hash, &rec) in &pieces {
             if TEMPLATES.contains(&hash) {
                 continue;
             }
+            let kind = kind_of(&mut m, &pieces, rec);
             let is_nipple = matches!(kind, KIND_BODY_NIPPLES | KIND_BODY_NIPPLES_2);
             let is_genital = matches!(kind, KIND_BODY_GENITALS | KIND_BODY_GENITALS_2);
             if is_nipple || is_genital {
@@ -734,7 +765,7 @@ mod game_tables {
                 }
             }
         }
-        (!out.is_empty()).then_some((kinds, out, anatomical))
+        Some(anatomical)
     }
 }
 

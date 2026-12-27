@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.0-beta.5
+
+- Restored `v0.2.0-beta.3`'s exact minimal 2-site startup (`PIECES` + `KINDS` only) for maximum Modmee / VISE compatibility:
+  - Removed `NAMES` (`0x041A_8CA2`) from startup `SITES` and deferred all `NAMES` / `VARIANTS` / `AnatomicalPool` reads strictly lazily until `NPC Anatomical Details (Beta)` is explicitly enabled and an adult NPC is stripped (zero `NAMES`/`ARCHETYPE` reads at startup or when the toggle is OFF).
+  - Kept full **Anti-Reset Anchor Protection** (permanent exclusion of all 5 verified Appearance Menu / `bbc-mods` anchor hashes + automatic resident anchor when bare).
+
 ## v0.2.0-beta.4
 
 - Fixed RAGE9 default-outfit reset when equipping an armored vest or adjusting Hat / Glasses / Mask after Jason or Lucia's clothes are stripped:
