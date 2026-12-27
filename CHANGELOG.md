@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0-beta.4
+
+- Fixed RAGE9 default-outfit reset when equipping an armored vest or adjusting Hat / Glasses / Mask after Jason or Lucia's clothes are stripped:
+  - Permanently excluded all 5 verified Appearance Menu / `bbc-mods` resident anchor hashes (`0xBD78_0BCC`, `0x3C0C_BB33`, `0x82F4_0164`, `0x71FA_0D78`, `0x2416_B112`) so they are never damaged or stripped even when `Jewelry` is enabled.
+  - Added built-in **Anti-Reset Anchor Protection** (`anti_reset_anchor`, **ON by default**): when the last wearable piece is stripped from Jason or Lucia, automatically attaches the gender-matched `bbc-mods`-safe resident anchor (`0xBD78_0BCC` for Jason, `0x71FA_0D78` for Lucia) so equipping armor or toggling accessories never snaps back to the default outfit — works both standalone and alongside Appearance Menu / Outfit Tools / Modmee / VISF / CBBE.
+- Added opt-in **NPC Anatomical Details (Beta)** toggle (`npc_anatomical_details`, **OFF by default**): when an adult NPC's Top or Bottoms/Underwear is stripped, randomly equips a gender-matched native RAGE9 `bodynipples` / `bodygenitals` catalog piece (strictly verified adult human rig only; inherits the NPC's native `skintone` automatically; zero external assets).
+
 ## v0.2.0-beta.3
 
 - Added instant **0% (Min)** and **100% (Max)** buttons (plus **+5% / -5% / Reset** and **Set All 0% / 100%**) for every Damage Type percentage in both the in-game menu and VIper Launcher UI.

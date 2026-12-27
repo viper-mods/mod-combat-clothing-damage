@@ -27,14 +27,16 @@ use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKind, Vec3};
 
-use crate::catalog::ClothingIndex;
+use crate::catalog::{
+    is_known_anchor_hash, ped_adult_gender, resident_anchor_for, ClothingIndex,
+};
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
 use crate::config::{
     apply_hit_damage, classify_hit_multi, classify_weapon_group, effective_chance_pct,
-    parse_hex_hash_list, select_target_piece, AttackerObservation, AutoRestoreMachine,
-    ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome, PriorityPreset,
-    RestoreTrigger, Rng, TargetProfile, WornPiece,
+    needs_anti_reset_anchor, parse_hex_hash_list, select_target_piece, AttackerObservation,
+    AutoRestoreMachine, ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome,
+    PriorityPreset, RestoreTrigger, Rng, TargetProfile, WornPiece,
 };
 use crate::sfx::RipCue;
 
@@ -204,6 +206,8 @@ impl State {
             "auto_restore_on_death_reload",
             self.cfg.auto_restore_on_death_reload,
         );
+        let _ = s.set("anti_reset_anchor", self.cfg.anti_reset_anchor);
+        let _ = s.set("npc_anatomical_details", self.cfg.npc_anatomical_details);
         let _ = s.save();
     }
 
@@ -506,13 +510,16 @@ impl State {
             return;
         };
 
+        let already_has_anchor = items.iter().any(|it| is_known_anchor_hash(it.hash));
+        let remaining_wearables = worn.iter().filter(|p| p.hash != target.hash).count();
+
         if is_player {
             if track.original_items.is_none() {
                 track.original_items = Some(items.clone());
             }
             if self.player_snapshot.is_none() {
                 if let Ok(model) = ped.entity().model() {
-                    self.player_snapshot = Some((model, items));
+                    self.player_snapshot = Some((model, items.clone()));
                 }
             }
             self.player_damaged = true;
@@ -556,8 +563,30 @@ impl State {
                 }
             }
             HitOutcome::Removed(piece) => {
-                if ped.take_off(piece.hash).is_ok() {
-                    track.stripped_count = track.stripped_count.saturating_add(1);
+                let mut extra_item: Option<Item> = None;
+                if is_player {
+                    if needs_anti_reset_anchor(
+                        self.cfg.anti_reset_anchor,
+                        remaining_wearables,
+                        already_has_anchor,
+                    ) {
+                        extra_item = resident_anchor_for(profile);
+                    }
+                } else if self.cfg.npc_anatomical_details {
+                    extra_item = self.pick_npc_anatomical_detail(ped, piece.slot, &items);
+                }
+
+                let stripped_ok = if let Some(add_it) = extra_item {
+                    apply_strip_with_item(g, ped, &items, piece.hash, add_it)
+                        .unwrap_or_else(|| ped.take_off(piece.hash).is_ok())
+                } else {
+                    ped.take_off(piece.hash).is_ok()
+                };
+
+                if stripped_ok {
+                    if let Some(t) = self.tracked.get_mut(&key) {
+                        t.stripped_count = t.stripped_count.saturating_add(1);
+                    }
                     if is_player {
                         if self.cfg.play_sfx {
                             sfx::play_rip(RipCue::TearOff);
@@ -583,6 +612,55 @@ impl State {
                     }
                 }
             }
+        }
+    }
+
+    fn pick_npc_anatomical_detail(
+        &mut self,
+        ped: &Ped<'_>,
+        stripped_slot: ClothingSlot,
+        current_items: &[Item],
+    ) -> Option<Item> {
+        let model = ped.entity().model().ok()?;
+        let is_female = ped_adult_gender(model)?;
+        match stripped_slot {
+            ClothingSlot::Top => {
+                if current_items
+                    .iter()
+                    .any(|it| self.catalog.anatomical.nipple_hashes.contains(&it.hash))
+                {
+                    return None;
+                }
+                let pool = if is_female {
+                    &self.catalog.anatomical.female_nipples
+                } else {
+                    &self.catalog.anatomical.male_nipples
+                };
+                if pool.is_empty() {
+                    return None;
+                }
+                let idx = self.rng.next_usize(pool.len());
+                pool.get(idx).copied()
+            }
+            ClothingSlot::Bottoms | ClothingSlot::Underwear => {
+                if current_items
+                    .iter()
+                    .any(|it| self.catalog.anatomical.genital_hashes.contains(&it.hash))
+                {
+                    return None;
+                }
+                let pool = if is_female {
+                    &self.catalog.anatomical.female_genitals
+                } else {
+                    &self.catalog.anatomical.male_genitals
+                };
+                if pool.is_empty() {
+                    return None;
+                }
+                let idx = self.rng.next_usize(pool.len());
+                pool.get(idx).copied()
+            }
+            _ => None,
         }
     }
 
@@ -810,6 +888,10 @@ impl SharedMenu {
                 .description("Play crisp procedural cloth-rip audio on damage & removal."),
             Row::toggle("Auto-Restore on Death / Reload", c.auto_restore_on_death_reload)
                 .description("Automatically restore clothing after death/respawn or save reload."),
+            Row::toggle("Anti-Reset Anchor Protection", c.anti_reset_anchor)
+                .description("Keeps a tiny unobtrusive anchor when bare so armor/hat/mask never resets outfit."),
+            Row::toggle("NPC Anatomical Details (Beta)", c.npc_anatomical_details)
+                .description("Opt-in: equips random gender-matched native body details on stripped adult NPCs."),
             Row::action("Restore Player Outfit")
                 .description("Restore any clothing removed during combat."),
         ]
@@ -975,6 +1057,8 @@ impl MenuHandler for SharedMenu {
                     15 => st.cfg.notify_removal = on,
                     16 => st.cfg.play_sfx = on,
                     17 => st.cfg.auto_restore_on_death_reload = on,
+                    18 => st.cfg.anti_reset_anchor = on,
+                    19 => st.cfg.npc_anatomical_details = on,
                     _ => return Ok(()),
                 }
                 st.save_config(g);
@@ -1040,7 +1124,7 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                18 => {
+                20 => {
                     State::restore_player_outfit(&self.0, g, false)?;
                 }
                 _ => {}
@@ -1203,7 +1287,52 @@ fn load_config(m: &mut Mod) -> Config {
     if let Some(b) = m.setting_bool("auto_restore_on_death_reload") {
         cfg.auto_restore_on_death_reload = b;
     }
+    if let Some(b) = m.setting_bool("anti_reset_anchor") {
+        cfg.anti_reset_anchor = b;
+    }
+    if let Some(b) = m.setting_bool("npc_anatomical_details") {
+        cfg.npc_anatomical_details = b;
+    }
     cfg.clamp()
+}
+
+/// Applies `(current_items - remove_hash) + add_item` via `Outfit::apply` so a protagonist
+/// never hits 0 wearables (preventing RAGE9's default-outfit reset) or an adult NPC receives
+/// a gender-matched native body detail piece atomically with the strip.
+fn apply_strip_with_item(
+    g: &Game<'_>,
+    ped: &Ped<'_>,
+    current_items: &[Item],
+    remove_hash: u32,
+    add_item: Item,
+) -> Option<bool> {
+    let outfit = Outfit::new(g).ok()?;
+    let mut added = 0usize;
+    for &it in current_items {
+        if it.hash == remove_hash {
+            continue;
+        }
+        if outfit.add(g, it).is_ok() {
+            added += 1;
+        }
+    }
+    if !current_items.iter().any(|it| it.hash == add_item.hash) && outfit.add(g, add_item).is_ok() {
+        added += 1;
+    }
+    if added == 0 {
+        outfit.release(g);
+        return None;
+    }
+    match outfit.apply(g, ped, move |g, _res| {
+        outfit.release(g);
+        Ok(())
+    }) {
+        Ok(()) => Some(true),
+        Err(_) => {
+            outfit.release(g);
+            None
+        }
+    }
 }
 
 fn register(m: &mut Mod) {

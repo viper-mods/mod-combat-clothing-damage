@@ -218,6 +218,14 @@
       <label>Auto-Restore on Death / Reload <span class="hint">Automatically restore clothing after death/respawn or save reload.</span></label>
       <input id="auto_restore_on_death_reload" type="checkbox" checked />
     </div>
+    <div class="row">
+      <label>Anti-Reset Anchor Protection <span class="hint">Keeps a tiny unobtrusive gender-matched anchor when bare so equipping armor or Hat/Glasses/Mask never resets your outfit.</span></label>
+      <input id="anti_reset_anchor" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>NPC Anatomical Details (Beta) <span class="hint">Opt-in: equips random gender-matched native RAGE9 body details (inherits NPC skin tone) when adult NPCs are stripped.</span></label>
+      <input id="npc_anatomical_details" type="checkbox" />
+    </div>
   </div>
 
   <div id="status" class="status">Ready.</div>
@@ -269,7 +277,8 @@
     const BOOLS = [
       'enabled', 'affect_player', 'affect_npcs', 'damaged_before_removal', 'random_order',
       ...SLOT_IDS,
-      'notify_damage', 'notify_removal', 'play_sfx', 'auto_restore_on_death_reload'
+      'notify_damage', 'notify_removal', 'play_sfx', 'auto_restore_on_death_reload',
+      'anti_reset_anchor', 'npc_anatomical_details'
     ];
     const INTS = [
       'npc_radius_m', 'chance_bladed', 'chance_explosion', 'chance_firearm',

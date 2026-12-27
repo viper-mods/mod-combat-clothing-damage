@@ -425,6 +425,13 @@ pub struct Config {
     pub notify_removal: bool,
     pub play_sfx: bool,
     pub auto_restore_on_death_reload: bool,
+    /// Keeps 1 unobtrusive gender-matched resident anchor on Jason/Lucia when the last
+    /// wearable garment is stripped so equipping armor or Hat/Glasses/Mask never triggers
+    /// RAGE9's 0-clothing default-outfit reset.
+    pub anti_reset_anchor: bool,
+    /// Opt-in: equips randomized gender-matched native RAGE9 body details (`bodynipples` /
+    /// `bodygenitals`) on stripped adult NPCs (inherits each NPC's own native skin tone).
+    pub npc_anatomical_details: bool,
 }
 
 impl Default for Config {
@@ -454,6 +461,8 @@ impl Default for Config {
             notify_removal: true,
             play_sfx: true,
             auto_restore_on_death_reload: true,
+            anti_reset_anchor: true,
+            npc_anatomical_details: false,
         }
     }
 }
@@ -573,7 +582,9 @@ min_damage_hp = {}\n\
 notify_damage = {}\n\
 notify_removal = {}\n\
 play_sfx = {}\n\
-auto_restore_on_death_reload = {}\n",
+auto_restore_on_death_reload = {}\n\
+anti_reset_anchor = {}\n\
+npc_anatomical_details = {}\n",
             hashes.join(","),
             self.cooldown_ms,
             self.min_damage_hp,
@@ -581,6 +592,8 @@ auto_restore_on_death_reload = {}\n",
             self.notify_removal,
             self.play_sfx,
             self.auto_restore_on_death_reload,
+            self.anti_reset_anchor,
+            self.npc_anatomical_details,
         ));
         out
     }
@@ -665,6 +678,8 @@ auto_restore_on_death_reload = {}\n",
                 "notify_removal" => if let Some(b) = parse_bool(val) { cfg.notify_removal = b; },
                 "play_sfx" => if let Some(b) = parse_bool(val) { cfg.play_sfx = b; },
                 "auto_restore_on_death_reload" => if let Some(b) = parse_bool(val) { cfg.auto_restore_on_death_reload = b; },
+                "anti_reset_anchor" => if let Some(b) = parse_bool(val) { cfg.anti_reset_anchor = b; },
+                "npc_anatomical_details" => if let Some(b) = parse_bool(val) { cfg.npc_anatomical_details = b; },
                 _ => {
                     for profile in [TargetProfile::Jason, TargetProfile::Lucia, TargetProfile::Npc] {
                         if let Some(rest) = key.strip_prefix(profile.key_prefix()).and_then(|s| s.strip_prefix('_')) {
@@ -1115,6 +1130,17 @@ impl AutoRestoreMachine {
     }
 }
 
+/// Returns `true` when removing the current piece would drop a protagonist to 0 remaining
+/// wearable items and no anchor accessory is worn yet, so attaching a resident anchor is needed
+/// to prevent RAGE9's 0-clothing default-outfit reset on armor/accessory changes.
+pub const fn needs_anti_reset_anchor(
+    enabled: bool,
+    remaining_wearables: usize,
+    already_has_anchor: bool,
+) -> bool {
+    enabled && remaining_wearables == 0 && !already_has_anchor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,6 +1318,8 @@ mod tests {
             notify_removal: true,
             play_sfx: false,
             auto_restore_on_death_reload: false,
+            anti_reset_anchor: false,
+            npc_anatomical_details: true,
         };
         orig.jason_slots.masks = false;
         orig.lucia_slots.jewelry = false;
@@ -1344,5 +1372,13 @@ mod tests {
         assert_eq!(parsed.npc_radius_m, 60);
         assert_eq!(parsed.cooldown_ms, 250);
         assert_eq!(parsed.min_damage_hp, 1);
+    }
+
+    #[test]
+    fn anti_reset_anchor_triggers_only_when_zero_wearables_remain_without_anchor() {
+        assert!(needs_anti_reset_anchor(true, 0, false));
+        assert!(!needs_anti_reset_anchor(true, 1, false));
+        assert!(!needs_anti_reset_anchor(true, 0, true));
+        assert!(!needs_anti_reset_anchor(false, 0, false));
     }
 }
