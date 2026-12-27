@@ -20,7 +20,7 @@
       color: var(--fg);
       font: 14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     }
-    h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
+    h2 { margin: 0 0 10px; font-size: 16px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -32,29 +32,43 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 6px 0;
+      gap: 10px;
+      padding: 5px 0;
     }
     .row label { flex: 1; }
+    .ctrl { display: flex; align-items: center; gap: 6px; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-      gap: 6px 16px;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 4px 16px;
     }
-    .hint { color: var(--muted); font-size: 12px; display: block; }
+    .hint { color: var(--muted); font-size: 12px; display: block; font-weight: 400; }
     input[type="number"], input[type="text"], select {
       background: rgba(0, 0, 0, 0.35);
       color: var(--fg);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 4px 8px;
-      min-width: 110px;
+      min-width: 82px;
     }
     input[type="text"] { min-width: 200px; }
     input[type="checkbox"] {
       width: 18px;
       height: 18px;
       accent-color: var(--accent);
+    }
+    button.mini {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.mini:hover {
+      background: rgba(255, 77, 125, 0.28);
+      border-color: var(--accent);
     }
     .status {
       font-size: 12px;
@@ -75,7 +89,7 @@
       <input id="affect_player" type="checkbox" checked />
     </div>
     <div class="row">
-      <label>Affect Nearby NPCs <span class="hint">Opt-in: tracks nearby NPCs in combat.</span></label>
+      <label>Affect Nearby NPCs <span class="hint">Opt-in: tracks nearby NPCs in combat (supports streamed NPC outfits).</span></label>
       <input id="affect_npcs" type="checkbox" />
     </div>
     <div class="row">
@@ -83,7 +97,7 @@
       <input id="npc_radius_m" type="number" min="5" max="60" step="5" value="20" />
     </div>
     <div class="row">
-      <label>Damaged Before Removal <span class="hint">First hit tears/frays; next hit removes.</span></label>
+      <label>Damaged Before Removal <span class="hint">First hit tears/frays a garment before removal.</span></label>
       <input id="damaged_before_removal" type="checkbox" checked />
     </div>
     <div class="row">
@@ -102,44 +116,79 @@
   </div>
 
   <div class="card">
-    <h2>Clothing Slots <span class="hint">Toggle damage per slot. Anchor/custom Appearance Menu &amp; Outfit Tools pieces are always excluded.</span></h2>
-    <div class="grid">
-      <div class="row"><label>Outerwear / Jackets</label><input id="slot_outerwear" type="checkbox" checked /></div>
-      <div class="row"><label>Tops / Shirts</label><input id="slot_top" type="checkbox" checked /></div>
-      <div class="row"><label>Bottoms / Pants</label><input id="slot_bottoms" type="checkbox" checked /></div>
-      <div class="row"><label>Shoes / Footwear</label><input id="slot_shoes" type="checkbox" checked /></div>
-      <div class="row"><label>Headwear / Hats</label><input id="slot_headwear" type="checkbox" checked /></div>
-      <div class="row"><label>Masks</label><input id="slot_masks" type="checkbox" checked /></div>
-      <div class="row"><label>Eyewear / Glasses</label><input id="slot_eyewear" type="checkbox" checked /></div>
-      <div class="row"><label>Gloves</label><input id="slot_gloves" type="checkbox" checked /></div>
-      <div class="row"><label>Jewelry</label><input id="slot_jewelry" type="checkbox" checked /></div>
-      <div class="row"><label>Bags</label><input id="slot_bags" type="checkbox" checked /></div>
-      <div class="row"><label>Accessories / Gear</label><input id="slot_accessories" type="checkbox" checked /></div>
-      <div class="row"><label>Underwear (off by default)</label><input id="slot_underwear" type="checkbox" /></div>
+    <h2>
+      <span>Damage Chances (%)</span>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setAllChances(0)">All 0%</button>
+        <button class="mini" type="button" onclick="setAllChances(100)">All 100%</button>
+      </span>
+    </h2>
+    <div class="row">
+      <label>Bladed / Sharp Melee (%)</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('chance_bladed', 0)">0%</button>
+        <input id="chance_bladed" type="number" min="0" max="100" step="5" value="45" />
+        <button class="mini" type="button" onclick="setVal('chance_bladed', 100)">100%</button>
+      </span>
     </div>
-    <div class="row" style="margin-top:8px;">
-      <label>Extra Excluded Hashes <span class="hint">Optional comma-separated hex item hashes to never damage.</span></label>
-      <input id="excluded_hashes" type="text" placeholder="e.g. 1234ABCD, 5678EF01" />
+    <div class="row">
+      <label>Explosions / Fire (%)</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('chance_explosion', 0)">0%</button>
+        <input id="chance_explosion" type="number" min="0" max="100" step="5" value="55" />
+        <button class="mini" type="button" onclick="setVal('chance_explosion', 100)">100%</button>
+      </span>
+    </div>
+    <div class="row">
+      <label>Firearms / Bullets (%)</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('chance_firearm', 0)">0%</button>
+        <input id="chance_firearm" type="number" min="0" max="100" step="5" value="20" />
+        <button class="mini" type="button" onclick="setVal('chance_firearm', 100)">100%</button>
+      </span>
+    </div>
+    <div class="row">
+      <label>Fists / Blunt Melee (%)</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('chance_blunt', 0)">0%</button>
+        <input id="chance_blunt" type="number" min="0" max="100" step="5" value="15" />
+        <button class="mini" type="button" onclick="setVal('chance_blunt', 100)">100%</button>
+      </span>
     </div>
   </div>
 
   <div class="card">
-    <h2>Damage Chances (%)</h2>
+    <h2>Clothing Durability (HP) <span class="hint">Per-garment HP before removal (0 = instant).</span></h2>
     <div class="row">
-      <label>Bladed / Sharp Melee (%)</label>
-      <input id="chance_bladed" type="number" min="0" max="100" step="5" value="45" />
+      <label>Jason Clothing HP</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('jason_clothing_hp', 0)">Instant</button>
+        <input id="jason_clothing_hp" type="number" min="0" max="500" step="5" value="50" />
+      </span>
     </div>
     <div class="row">
-      <label>Explosions / Fire (%)</label>
-      <input id="chance_explosion" type="number" min="0" max="100" step="5" value="55" />
+      <label>Lucia Clothing HP</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('lucia_clothing_hp', 0)">Instant</button>
+        <input id="lucia_clothing_hp" type="number" min="0" max="500" step="5" value="50" />
+      </span>
     </div>
     <div class="row">
-      <label>Firearms / Bullets (%)</label>
-      <input id="chance_firearm" type="number" min="0" max="100" step="5" value="20" />
+      <label>NPC Clothing HP</label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('npc_clothing_hp', 0)">Instant</button>
+        <input id="npc_clothing_hp" type="number" min="0" max="500" step="5" value="25" />
+      </span>
     </div>
+  </div>
+
+  <div id="slot-sections"></div>
+
+  <div class="card">
+    <h2>Extra Excluded Hashes</h2>
     <div class="row">
-      <label>Fists / Blunt Melee (%)</label>
-      <input id="chance_blunt" type="number" min="0" max="100" step="5" value="15" />
+      <label>Protected Item Hashes <span class="hint">Comma-separated hex hashes to never damage (anchor/custom pieces are always protected automatically).</span></label>
+      <input id="excluded_hashes" type="text" placeholder="e.g. 1234ABCD, 5678EF01" />
     </div>
   </div>
 
@@ -174,26 +223,104 @@
   <div id="status" class="status">Ready.</div>
 
   <script>
+    const PROFILES = [
+      { key: 'jason', title: 'Jason Clothing Slots' },
+      { key: 'lucia', title: 'Lucia Clothing Slots' },
+      { key: 'npc', title: 'NPC Clothing Slots' }
+    ];
+    const SLOTS = [
+      ['slot_outerwear', 'Outerwear / Jackets', true],
+      ['slot_top', 'Tops / Shirts', true],
+      ['slot_bottoms', 'Bottoms / Pants', true],
+      ['slot_shoes', 'Shoes / Footwear', true],
+      ['slot_headwear', 'Headwear / Hats', true],
+      ['slot_masks', 'Masks', true],
+      ['slot_eyewear', 'Eyewear / Glasses', true],
+      ['slot_gloves', 'Gloves', true],
+      ['slot_jewelry', 'Jewelry', true],
+      ['slot_bags', 'Bags', true],
+      ['slot_accessories', 'Accessories / Gear', true],
+      ['slot_underwear', 'Underwear (off by default)', false]
+    ];
+
+    const slotContainer = document.getElementById('slot-sections');
+    const SLOT_IDS = [];
+    for (const prof of PROFILES) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `
+        <h2>
+          <span>${prof.title}</span>
+          <span class="ctrl">
+            <button class="mini" type="button" onclick="setProfileSlots('${prof.key}', true)">All On</button>
+            <button class="mini" type="button" onclick="setProfileSlots('${prof.key}', false)">All Off</button>
+          </span>
+        </h2>
+        <div class="grid">
+          ${SLOTS.map(([sk, label, def]) => {
+            const id = `${prof.key}_${sk}`;
+            SLOT_IDS.push(id);
+            return `<div class="row"><label>${label}</label><input id="${id}" type="checkbox" ${def ? 'checked' : ''} /></div>`;
+          }).join('')}
+        </div>`;
+      slotContainer.appendChild(card);
+    }
+
     const BOOLS = [
       'enabled', 'affect_player', 'affect_npcs', 'damaged_before_removal', 'random_order',
-      'slot_outerwear', 'slot_top', 'slot_bottoms', 'slot_shoes', 'slot_headwear',
-      'slot_masks', 'slot_eyewear', 'slot_gloves', 'slot_jewelry', 'slot_bags',
-      'slot_accessories', 'slot_underwear',
+      ...SLOT_IDS,
       'notify_damage', 'notify_removal', 'play_sfx', 'auto_restore_on_death_reload'
     ];
     const INTS = [
       'npc_radius_m', 'chance_bladed', 'chance_explosion', 'chance_firearm',
-      'chance_blunt', 'cooldown_ms', 'min_damage_hp'
+      'chance_blunt', 'jason_clothing_hp', 'lucia_clothing_hp', 'npc_clothing_hp',
+      'cooldown_ms', 'min_damage_hp'
     ];
     let parsed = { keys: {}, mod: {} };
 
+    function setVal(id, v) {
+      document.getElementById(id).value = String(v);
+      save();
+    }
+
+    function setAllChances(v) {
+      for (const id of ['chance_bladed', 'chance_explosion', 'chance_firearm', 'chance_blunt']) {
+        document.getElementById(id).value = String(v);
+      }
+      save();
+    }
+
+    function setProfileSlots(profKey, on) {
+      for (const [sk] of SLOTS) {
+        if (sk === 'slot_underwear' && on) continue;
+        document.getElementById(`${profKey}_${sk}`).checked = on;
+      }
+      save();
+    }
+
     function applyToUi(cfg) {
       const m = (cfg && cfg.mod) || {};
+      // Backwards-compatible legacy slot_* and clothing_hp fallback.
+      for (const prof of PROFILES) {
+        for (const [sk] of SLOTS) {
+          const full = `${prof.key}_${sk}`;
+          if (typeof m[full] === 'boolean') {
+            document.getElementById(full).checked = m[full];
+          } else if (typeof m[sk] === 'boolean') {
+            document.getElementById(full).checked = m[sk];
+          } else if (sk === 'slot_underwear' && typeof m.strip_underwear === 'boolean') {
+            document.getElementById(full).checked = m.strip_underwear;
+          }
+        }
+        const hpKey = `${prof.key}_clothing_hp`;
+        if (typeof m[hpKey] === 'number') {
+          document.getElementById(hpKey).value = String(m[hpKey]);
+        } else if (typeof m.clothing_hp === 'number') {
+          document.getElementById(hpKey).value = String(m.clothing_hp);
+        }
+      }
       for (const id of BOOLS) {
         if (typeof m[id] === 'boolean') document.getElementById(id).checked = m[id];
-      }
-      if (typeof m.slot_underwear !== 'boolean' && typeof m.strip_underwear === 'boolean') {
-        document.getElementById('slot_underwear').checked = m.strip_underwear;
       }
       for (const id of INTS) {
         if (typeof m[id] === 'number') document.getElementById(id).value = String(m[id]);
@@ -205,7 +332,6 @@
     async function save() {
       const m = Object.assign({}, parsed.mod || {});
       for (const id of BOOLS) m[id] = document.getElementById(id).checked;
-      m.strip_underwear = m.slot_underwear;
       for (const id of INTS) m[id] = Number(document.getElementById(id).value) || 0;
       m.priority = document.getElementById('priority').value;
       m.excluded_hashes = document.getElementById('excluded_hashes').value.trim();

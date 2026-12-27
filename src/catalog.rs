@@ -1,9 +1,8 @@
 //! Safe, read-only classification of GTA VI clothing item hashes into
-//! granular removable [`ClothingSlot`] categories.
+//! granular removable [`ClothingSlot`] categories, with O(1) on-demand
+//! live `PIECES` Swiss-table lookup for dynamically streamed NPC outfits.
 //!
-//! Reads the game's verified clothing piece and kind tables (same verified
-//! sites used by Appearance Menu) with OS-checked memory reads and strict
-//! exclusion of:
+//! Strictly excludes:
 //! - all `kept`/body/hair/skin/tattoo/makeup/wound/body-shape kinds,
 //! - all piercings, nails, pins, tags, tapes, patches, medical, hair accessories,
 //!   specialcase, fitted, and preset kinds (used as anchor/technical slots),
@@ -229,21 +228,38 @@ pub fn parse_appearance_menu_pieces(text: &str) -> BTreeSet<u32> {
     out
 }
 
-/// Cached mapping of removable clothing item hash -> [`ClothingSlot`],
-/// plus permanently excluded anchor/custom piece hashes.
+/// Cached mapping of clothing item hash -> `Option<ClothingSlot>`,
+/// plus permanently excluded anchor/custom piece hashes and cached `KINDS` table
+/// for O(1) on-demand resolution of dynamically streamed NPC clothing items.
 #[derive(Default)]
 pub struct ClothingIndex {
-    slots: BTreeMap<u32, ClothingSlot>,
+    slots: BTreeMap<u32, Option<ClothingSlot>>,
+    kinds: BTreeMap<u32, bool>,
     protected_hashes: BTreeSet<u32>,
     loaded: bool,
 }
 
 impl ClothingIndex {
-    pub fn slot_of(&self, item_hash: u32, extra_excluded: &BTreeSet<u32>) -> Option<ClothingSlot> {
+    /// Looks up the removable [`ClothingSlot`] for `item_hash`.
+    /// On a cache miss (e.g. a newly streamed NPC outfit piece), probes the live
+    /// RAGE9 `PIECES` Swiss-table in O(1) and caches the result.
+    pub fn slot_of(&mut self, item_hash: u32, extra_excluded: &BTreeSet<u32>) -> Option<ClothingSlot> {
         if self.protected_hashes.contains(&item_hash) || extra_excluded.contains(&item_hash) {
             return None;
         }
-        self.slots.get(&item_hash).copied()
+        if let Some(&cached) = self.slots.get(&item_hash) {
+            return cached;
+        }
+        #[cfg(not(test))]
+        if self.loaded {
+            let resolved = game_tables::lookup_live_piece_slot(&self.kinds, item_hash);
+            // Only cache if found (or confirmed excluded); keeps memory bounded & handles late streams.
+            if resolved.is_some() || self.slots.len() < 32_768 {
+                self.slots.insert(item_hash, resolved);
+            }
+            return resolved;
+        }
+        None
     }
 
     /// Reads the game's clothing piece & kind tables once and loads any Appearance Menu
@@ -253,14 +269,16 @@ impl ClothingIndex {
         if self.loaded {
             return true;
         }
-        if let Some(map) = read_game_clothing_slots() {
+        if let Some((kinds, map)) = game_tables::read_game_clothing_slots() {
             let protected = read_appearance_menu_protected_hashes();
             viper::log!(
-                "combat-clothing-damage: indexed {} removable clothing items ({} protected custom/anchor hashes)",
+                "combat-clothing-damage: indexed {} removable clothing items ({} kinds, {} protected custom/anchor hashes)",
                 map.len(),
+                kinds.len(),
                 protected.len()
             );
-            self.slots = map;
+            self.kinds = kinds;
+            self.slots = map.into_iter().map(|(h, s)| (h, Some(s))).collect();
             self.protected_hashes = protected;
             self.loaded = true;
             return true;
@@ -303,6 +321,7 @@ mod game_tables {
     const PIECE_SIZE: usize = 0x58;
     const PIECE_KIND: usize = 0x18;
     const PARENT: usize = 0x04;
+    const EMPTY: u8 = 0x80;
 
     /// Verified `mov reg, [rip+table]` instruction sites for `PIECES` & `KINDS`.
     const SITES: [(u32, [u8; 7]); 2] = [
@@ -381,7 +400,7 @@ mod game_tables {
             let base = groups + g * 0xD0;
             let ctrl: [u8; 16] = m.get(base)?;
             for (i, c) in ctrl.iter().enumerate() {
-                if *c >= 0x80 {
+                if *c >= EMPTY {
                     continue;
                 }
                 let [hash, index]: [u32; 2] = m.get(base + 0x10 + 12 * i)?;
@@ -410,7 +429,60 @@ mod game_tables {
         0
     }
 
-    pub fn read_game_clothing_slots() -> Option<BTreeMap<u32, ClothingSlot>> {
+    /// O(1) Swiss-table probe for a single piece hash in the live `PIECES` table.
+    fn find_live_piece(m: &mut Mem, records: usize, groups: usize, n: usize, hash: u32) -> Option<usize> {
+        let mut g = (hash as usize >> 7) & (n - 1);
+        for _ in 0..n.min(64) {
+            let base = groups + g * 0xD0;
+            let ctrl: [u8; 16] = m.get(base)?;
+            let mut saw_empty = false;
+            for (i, &c) in ctrl.iter().enumerate() {
+                if c == EMPTY {
+                    saw_empty = true;
+                } else if c < EMPTY {
+                    let [k, index]: [u32; 2] = m.get(base + 0x10 + 12 * i)?;
+                    if k == hash {
+                        let rec = records + index as usize * PIECE_SIZE;
+                        if (index as usize) < n * 16 && m.get::<u32>(rec) == Some(hash) {
+                            return Some(rec);
+                        }
+                    }
+                }
+            }
+            if saw_empty {
+                return None;
+            }
+            g = (g + 1) & (n - 1);
+        }
+        None
+    }
+
+    /// Resolves a single newly-streamed clothing piece hash (e.g. from an NPC) directly
+    /// from RAGE9's live `PIECES` table without rescanning the entire catalog.
+    pub fn lookup_live_piece_slot(kinds: &BTreeMap<u32, bool>, mut hash: u32) -> Option<ClothingSlot> {
+        let mut m = Mem::default();
+        let t: usize = m.get(game_addr(PIECES))?;
+        if m.get::<u8>(t + 0x28)? != 1 {
+            return None;
+        }
+        let records: usize = m.get(t + 0x10)?;
+        let n = (m.get::<u32>(t + 0x18)? & 0x0FFF_FFFF) as usize;
+        let groups: usize = m.get(t + 0x20)?;
+        if !n.is_power_of_two() || n > 0x1_0000 {
+            return None;
+        }
+        for _ in 0..8 {
+            let rec = find_live_piece(&mut m, records, groups, n, hash)?;
+            if let Some(kind) = m.get::<u32>(rec + PIECE_KIND).filter(|&k| k != 0) {
+                let kept = kinds.get(&kind).copied().unwrap_or(true);
+                return slot_for_kind(kind, kept);
+            }
+            hash = m.get::<u32>(rec + PARENT).filter(|&h| h != 0)?;
+        }
+        None
+    }
+
+    pub fn read_game_clothing_slots() -> Option<(BTreeMap<u32, bool>, BTreeMap<u32, ClothingSlot>)> {
         let mut m = Mem::default();
         if !sites_match(&mut m) {
             return None;
@@ -425,12 +497,9 @@ mod game_tables {
                 out.insert(hash, slot);
             }
         }
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then_some((kinds, out))
     }
 }
-
-#[cfg(not(test))]
-use game_tables::read_game_clothing_slots;
 
 #[cfg(test)]
 mod tests {
@@ -477,8 +546,8 @@ mod tests {
         assert!(!protected.contains(&0x1122_3344));
 
         let mut idx = ClothingIndex::default();
-        idx.slots.insert(0xAABB_CCDD, ClothingSlot::Accessories);
-        idx.slots.insert(0x1122_3344, ClothingSlot::Top);
+        idx.slots.insert(0xAABB_CCDD, Some(ClothingSlot::Accessories));
+        idx.slots.insert(0x1122_3344, Some(ClothingSlot::Top));
         idx.protected_hashes = protected;
 
         let extra = BTreeSet::from([0x1122_3344]);

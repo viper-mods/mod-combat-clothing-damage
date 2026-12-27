@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.0-beta.3
+
+- Added instant **0% (Min)** and **100% (Max)** buttons (plus **+5% / -5% / Reset** and **Set All 0% / 100%**) for every Damage Type percentage in both the in-game menu and VIper Launcher UI.
+- Added separate **Clothing HP (Durability)** settings for **Jason**, **Lucia**, and **NPCs** (`jason_clothing_hp`, `lucia_clothing_hp`, `npc_clothing_hp`, `0` = instant 1-hit removal).
+- Separated **Clothing Slots** into three independent sections — **Jason Clothing Slots**, **Lucia Clothing Slots**, and **NPC Clothing Slots** — in the in-game menu, persisted TOML config, and Launcher UI (backwards-compatible with legacy `slot_*` keys).
+- Fixed NPC clothing damage missing dynamically streamed NPC outfits: added O(1) on-demand Swiss-table lookup against RAGE9's live `PIECES` catalog whenever a newly-streamed NPC item hash is encountered, while keeping all anchor/custom/body exclusions intact.
+- Optimized the 150 ms combat tick hot path: single `position()` pass per ped, 120 m spatial culling before gunshot tracking, lazy damage classification, and zero outfit-snapshot cloning for NPCs.
+
 ## v0.2.0-beta.2
 
 - Added **Auto-Restore on Death / Reload** toggle (`auto_restore_on_death_reload`, **ON by default**) in the in-game Mod Menu, persisted TOML config, and VIper Launcher settings UI.

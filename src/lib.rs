@@ -2,7 +2,9 @@
 //! Lucia, and optional nearby NPCs.
 //!
 //! Uses RAGE9's native outfit item APIs (`Outfit::of`, `Ped::take_off`, `Outfit::apply`)
-//! so it stays 100% compatible with Appearance Menu, Modmee, Outfit Tools, VISF, and CBBE.
+//! with O(1) on-demand `PIECES` catalog lookup for streamed NPC outfits so it works
+//! reliably on both protagonists and NPCs while staying 100% compatible with Appearance
+//! Menu, Modmee, Outfit Tools, VISF, and CBBE.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -23,25 +25,36 @@ use core::cell::RefCell;
 use viper::appearance::{Item, Outfit};
 use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKind};
+use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKind, Vec3};
 
 use crate::catalog::ClothingIndex;
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
 use crate::config::{
-    apply_hit_stage, classify_hit_multi, classify_weapon_group, effective_chance_pct,
+    apply_hit_damage, classify_hit_multi, classify_weapon_group, effective_chance_pct,
     parse_hex_hash_list, select_target_piece, AttackerObservation, AutoRestoreMachine,
     ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome, PriorityPreset,
-    RestoreTrigger, Rng, WornPiece,
+    RestoreTrigger, Rng, TargetProfile, WornPiece,
 };
 use crate::sfx::RipCue;
 
+/// Verified GTA VI protagonist models (Jason & Lucia).
+const MODEL_JASON: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
+const MODEL_LUCIA: Model = Model::from_hash(0x6B13_B6B4_3F95_9856);
+
 const POLL_MS: u64 = 150;
 const RECENT_SHOT_WINDOW_MS: u64 = 2000;
+const MAX_SCAN_DIST_M: f32 = 120.0;
 const MAX_TRACKED_NPCS: usize = 24;
+
 const PAGE_MAIN: u32 = 1;
 const PAGE_CHANCES: u32 = 2;
-const PAGE_SLOTS: u32 = 3;
+const PAGE_HP: u32 = 3;
+const PAGE_SLOTS_JASON: u32 = 4;
+const PAGE_SLOTS_LUCIA: u32 = 5;
+const PAGE_SLOTS_NPC: u32 = 6;
+const PAGE_CHANCE_BASE: u32 = 10; // 10..=13 for the 4 DamageCategory items
+const PAGE_HP_BASE: u32 = 20; // 20=Jason, 21=Lucia, 22=NPC
 
 #[cfg(not(test))]
 viper::register!(register);
@@ -62,10 +75,21 @@ impl PedKey {
     }
 }
 
+/// Precomputed per-tick ped snapshot (avoids repeated `position()` calls on the hot path).
+#[derive(Clone, Copy)]
+struct ScannedPed<'g> {
+    ped: Ped<'g>,
+    key: PedKey,
+    pos: Vec3,
+    dist_to_player: f32,
+}
+
 struct PedTrack {
     last_health: f32,
     cooldown: CooldownGate,
-    damaged_items: BTreeMap<u32, u8>,
+    /// Remaining Clothing HP per garment item hash.
+    item_hp: BTreeMap<u32, f32>,
+    /// Only populated for the player (never cloned for NPCs).
     original_items: Option<Vec<Item>>,
     stripped_count: u32,
     last_seen_ms: u64,
@@ -76,7 +100,7 @@ impl PedTrack {
         Self {
             last_health: health,
             cooldown: CooldownGate::default(),
-            damaged_items: BTreeMap::new(),
+            item_hp: BTreeMap::new(),
             original_items: None,
             stripped_count: 0,
             last_seen_ms: now_ms,
@@ -100,6 +124,8 @@ struct State {
     last_player_key: Option<PedKey>,
     /// Last poll timestamp (detects loading screen / savegame reload gaps).
     last_tick_ms: Option<u64>,
+    /// Total NPC clothing pieces stripped (for lightweight diagnostic logging).
+    npc_strips_total: u32,
     auto_restore: AutoRestoreMachine,
     rng: Rng,
     restoring: bool,
@@ -118,9 +144,18 @@ impl State {
             player_damaged: false,
             last_player_key: None,
             last_tick_ms: None,
+            npc_strips_total: 0,
             auto_restore: AutoRestoreMachine::default(),
             rng: Rng::new(0xC0BA_7C10_7419_DA3A),
             restoring: false,
+        }
+    }
+
+    fn player_profile(ped: &Ped<'_>) -> TargetProfile {
+        match ped.entity().model().ok() {
+            Some(m) if m == MODEL_LUCIA => TargetProfile::Lucia,
+            Some(m) if m == MODEL_JASON => TargetProfile::Jason,
+            _ => TargetProfile::Jason,
         }
     }
 
@@ -150,16 +185,25 @@ impl State {
         let _ = s.set("priority", self.cfg.priority.key());
         let _ = s.set("random_order", self.cfg.random_order);
         let _ = s.set("damaged_before_removal", self.cfg.damaged_before_removal);
-        for slot in ClothingSlot::ALL {
-            let _ = s.set(slot.setting_key(), self.cfg.slot_enabled(slot));
+        let _ = s.set("jason_clothing_hp", self.cfg.jason_clothing_hp as i64);
+        let _ = s.set("lucia_clothing_hp", self.cfg.lucia_clothing_hp as i64);
+        let _ = s.set("npc_clothing_hp", self.cfg.npc_clothing_hp as i64);
+        for profile in [TargetProfile::Jason, TargetProfile::Lucia, TargetProfile::Npc] {
+            let toggles = self.cfg.slots(profile);
+            for slot in ClothingSlot::ALL {
+                let key = slot.profile_key(profile);
+                let _ = s.set(&key, toggles.enabled(slot));
+            }
         }
-        let _ = s.set("strip_underwear", self.cfg.slot_underwear);
         let _ = s.set("cooldown_ms", self.cfg.cooldown_ms as i64);
         let _ = s.set("min_damage_hp", self.cfg.min_damage_hp as i64);
         let _ = s.set("notify_damage", self.cfg.notify_damage);
         let _ = s.set("notify_removal", self.cfg.notify_removal);
         let _ = s.set("play_sfx", self.cfg.play_sfx);
-        let _ = s.set("auto_restore_on_death_reload", self.cfg.auto_restore_on_death_reload);
+        let _ = s.set(
+            "auto_restore_on_death_reload",
+            self.cfg.auto_restore_on_death_reload,
+        );
         let _ = s.save();
     }
 
@@ -190,7 +234,7 @@ impl State {
         self.player_damaged = false;
         self.player_snapshot = None;
         if let Some(t) = self.tracked.get_mut(&player_key) {
-            t.damaged_items.clear();
+            t.item_hp.clear();
             t.original_items = None;
             t.stripped_count = 0;
             t.cooldown.reset();
@@ -226,7 +270,6 @@ impl State {
             let player_key = PedKey::of(&player_ped);
             let is_alive = player_ped.death_state().ok() == Some(DeathState::Alive);
 
-            // Detect silent ped-handle reset (e.g. save reload / mission restart without event).
             if let Some(prev_key) = st.last_player_key {
                 if prev_key != player_key {
                     let cur_model = player_ped.entity().model().ok();
@@ -236,7 +279,8 @@ impl State {
                     };
                     let enabled = st.cfg.auto_restore_on_death_reload;
                     let had_damage = st.player_damaged;
-                    st.auto_restore.on_player_spawned(now, enabled, had_damage, same_model);
+                    st.auto_restore
+                        .on_player_spawned(now, enabled, had_damage, same_model);
                 }
             }
             st.last_player_key = Some(player_key);
@@ -255,34 +299,51 @@ impl State {
                     return;
                 };
 
-                let all_peds: Vec<Ped<'_>> = g
-                    .entities(EntityKind::Ped)
-                    .into_iter()
-                    .filter_map(|e| e.as_ped())
-                    .collect();
+                // Single spatial pass: compute position & distance once per ped, cull beyond 120 m.
+                let mut scanned: Vec<ScannedPed<'_>> = Vec::with_capacity(48);
+                for ent in g.entities(EntityKind::Ped) {
+                    let Some(ped) = ent.as_ped() else { continue };
+                    let key = PedKey::of(&ped);
+                    let pos = if key == player_key {
+                        player_pos
+                    } else {
+                        let Ok(p) = ped.position() else { continue };
+                        p
+                    };
+                    let dist = if key == player_key {
+                        0.0
+                    } else {
+                        pos.distance(player_pos)
+                    };
+                    if dist <= MAX_SCAN_DIST_M {
+                        scanned.push(ScannedPed {
+                            ped,
+                            key,
+                            pos,
+                            dist_to_player: dist,
+                        });
+                    }
+                }
 
-                st.update_shot_tracker(&all_peds, now);
+                st.update_shot_tracker(&scanned, now);
 
                 if st.cfg.affect_player && is_alive {
-                    st.process_ped(g, &player_ped, player_key, true, now, &all_peds);
+                    let profile = Self::player_profile(&player_ped);
+                    st.process_ped(g, &player_ped, player_key, player_pos, profile, now, &scanned);
                 }
 
                 if st.cfg.affect_npcs {
                     let max_dist = st.cfg.npc_radius_m as f32;
-                    let mut nearby: Vec<(f32, Ped<'_>)> = all_peds
+                    let mut npc_indices: Vec<(f32, usize)> = scanned
                         .iter()
-                        .copied()
-                        .filter(|p| PedKey::of(p) != player_key)
-                        .filter_map(|p| {
-                            let pos = p.position().ok()?;
-                            let d = pos.distance(player_pos);
-                            (d <= max_dist).then_some((d, p))
-                        })
+                        .enumerate()
+                        .filter(|(_, s)| s.key != player_key && s.dist_to_player <= max_dist)
+                        .map(|(i, s)| (s.dist_to_player, i))
                         .collect();
-                    nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    for (_, npc) in nearby.into_iter().take(MAX_TRACKED_NPCS) {
-                        let key = PedKey::of(&npc);
-                        st.process_ped(g, &npc, key, false, now, &all_peds);
+                    npc_indices.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (_, idx) in npc_indices.into_iter().take(MAX_TRACKED_NPCS) {
+                        let s = scanned[idx];
+                        st.process_ped(g, &s.ped, s.key, s.pos, TargetProfile::Npc, now, &scanned);
                     }
                 }
 
@@ -299,16 +360,15 @@ impl State {
         }
     }
 
-    fn update_shot_tracker(&mut self, all_peds: &[Ped<'_>], now: u64) {
-        for ped in all_peds {
-            let Ok(ts) = ped.last_fired_ms() else {
+    fn update_shot_tracker(&mut self, scanned: &[ScannedPed<'_>], now: u64) {
+        for s in scanned {
+            let Ok(ts) = s.ped.last_fired_ms() else {
                 continue;
             };
             if ts == 0 {
                 continue;
             }
-            let key = PedKey::of(ped);
-            match self.shot_tracker.get_mut(&key) {
+            match self.shot_tracker.get_mut(&s.key) {
                 Some((prev_ts, seen_at)) => {
                     if *prev_ts != ts {
                         *prev_ts = ts;
@@ -322,7 +382,7 @@ impl State {
                     } else {
                         now.saturating_sub(RECENT_SHOT_WINDOW_MS + 1)
                     };
-                    self.shot_tracker.insert(key, (ts, seen_at));
+                    self.shot_tracker.insert(s.key, (ts, seen_at));
                 }
             }
         }
@@ -355,15 +415,18 @@ impl State {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_ped(
         &mut self,
         g: &Game<'_>,
         ped: &Ped<'_>,
         key: PedKey,
-        is_player: bool,
+        pos: Vec3,
+        profile: TargetProfile,
         now: u64,
-        all_peds: &[Ped<'_>],
+        scanned: &[ScannedPed<'_>],
     ) {
+        let is_player = profile != TargetProfile::Npc;
         let Ok((cur_hp, _max_hp)) = ped.entity().health() else {
             return;
         };
@@ -380,7 +443,7 @@ impl State {
             track.last_seen_ms = now;
             let prev = track.last_health;
             track.last_health = cur_hp;
-            if cur_hp >= prev {
+            if prev <= 0.0 || cur_hp >= prev {
                 return;
             }
             prev - cur_hp
@@ -398,7 +461,7 @@ impl State {
             return;
         }
 
-        let category = self.detect_damage_category(g, ped, key, delta, now, all_peds);
+        let category = self.detect_damage_category(g, ped, key, pos, delta, now, scanned);
         let chance = effective_chance_pct(&self.cfg, category, delta);
         if !self.rng.roll_pct(chance) {
             return;
@@ -423,17 +486,30 @@ impl State {
             })
             .collect();
 
+        let slots = *self.cfg.slots(profile);
+        let max_clothing_hp = self.cfg.clothing_hp(profile);
+        let priority = self.cfg.priority;
+        let random_order = self.cfg.random_order;
+        let damaged_before_removal = self.cfg.damaged_before_removal;
+
         let Some(track) = self.tracked.get_mut(&key) else {
             return;
         };
-        let Some(target) = select_target_piece(&worn, &track.damaged_items, &self.cfg, &mut self.rng) else {
+        let Some(target) = select_target_piece(
+            &worn,
+            &track.item_hp,
+            &slots,
+            priority,
+            random_order,
+            &mut self.rng,
+        ) else {
             return;
         };
 
-        if track.original_items.is_none() {
-            track.original_items = Some(items.clone());
-        }
         if is_player {
+            if track.original_items.is_none() {
+                track.original_items = Some(items.clone());
+            }
             if self.player_snapshot.is_none() {
                 if let Ok(model) = ped.entity().model() {
                     self.player_snapshot = Some((model, items));
@@ -442,21 +518,40 @@ impl State {
             self.player_damaged = true;
         }
 
-        let outcome = apply_hit_stage(target, &mut track.damaged_items, self.cfg.damaged_before_removal);
+        let outcome = apply_hit_damage(
+            target,
+            delta,
+            max_clothing_hp,
+            damaged_before_removal,
+            &mut track.item_hp,
+        );
         track.cooldown.record(now);
 
         match outcome {
-            HitOutcome::Damaged(piece) => {
+            HitOutcome::Damaged {
+                piece,
+                remaining_hp,
+                max_hp,
+            } => {
                 if is_player {
                     if self.cfg.play_sfx {
                         sfx::play_rip(RipCue::Fray);
                     }
                     if self.cfg.notify_damage {
-                        let _ = g.notify(&format!(
-                            "Clothing damaged: {} frayed by {}!",
-                            piece.slot.short_label(),
-                            category.label()
-                        ));
+                        let msg = if max_hp > 0 {
+                            format!(
+                                "Clothing damaged: {} frayed by {} ({remaining_hp}/{max_hp} HP)!",
+                                piece.slot.short_label(),
+                                category.label()
+                            )
+                        } else {
+                            format!(
+                                "Clothing damaged: {} frayed by {}!",
+                                piece.slot.short_label(),
+                                category.label()
+                            )
+                        };
+                        let _ = g.notify(&msg);
                     }
                 }
             }
@@ -474,80 +569,103 @@ impl State {
                                 category.label()
                             ));
                         }
+                    } else {
+                        self.npc_strips_total = self.npc_strips_total.saturating_add(1);
+                        if self.npc_strips_total == 1 || self.npc_strips_total % 10 == 0 {
+                            viper::log!(
+                                "combat-clothing-damage: stripped NPC {} ({:#010x}) via {} (total NPC strips: {})",
+                                piece.slot.short_label(),
+                                piece.hash,
+                                category.label(),
+                                self.npc_strips_total
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn detect_damage_category(
         &self,
         g: &Game<'_>,
         victim: &Ped<'_>,
         victim_key: PedKey,
+        vpos: Vec3,
         delta: f32,
         now: u64,
-        all_peds: &[Ped<'_>],
+        scanned: &[ScannedPed<'_>],
     ) -> DamageCategory {
-        let on_fire = victim.entity().is_on_fire().unwrap_or(false);
-        let pos = victim.position().ok();
-        let nearby_fire = pos
-            .and_then(|p| g.fire_count_in_range(p, 4.5).ok())
-            .is_some_and(|c| c > 0);
+        // Fast path: burning or standing in fire requires zero attacker scanning.
+        if victim.entity().is_on_fire().unwrap_or(false)
+            || g.fire_count_in_range(vpos, 4.5).ok().is_some_and(|c| c > 0)
+        {
+            return DamageCategory::ExplosionFire;
+        }
 
-        let mut attackers: Vec<AttackerObservation> = Vec::new();
-        if let Some(vpos) = pos {
-            for other in all_peds {
-                let okey = PedKey::of(other);
-                if okey == victim_key {
-                    continue;
-                }
-                let Ok(opos) = other.position() else {
-                    continue;
-                };
-                let d = opos.distance(vpos);
-                if d > 120.0 {
-                    continue;
-                }
+        let mut attackers: Vec<AttackerObservation> = Vec::with_capacity(8);
+        for other in scanned {
+            if other.key == victim_key {
+                continue;
+            }
+            let d = other.pos.distance(vpos);
+            if d > MAX_SCAN_DIST_M {
+                continue;
+            }
 
-                let fired_recently = self.ped_fired_recently(okey, now);
-                let is_shooting = other
-                    .task_of(TaskKind::SHOOT)
+            let fired_recently = self.ped_fired_recently(other.key, now);
+            let is_fighting = d <= 5.0
+                && other
+                    .ped
+                    .task_of(TaskKind::FIGHT)
                     .is_ok_and(|t| t.status(g).is_active());
-                let is_fighting = d <= 6.0
-                    && other
-                        .task_of(TaskKind::FIGHT)
-                        .is_ok_and(|t| t.status(g).is_active());
-                let armed_firearm = ped_is_armed_firearm(other);
-                let weapon_category = other
+            let is_shooting = if fired_recently {
+                true
+            } else {
+                other
+                    .ped
+                    .task_of(TaskKind::SHOOT)
+                    .is_ok_and(|t| t.status(g).is_active())
+            };
+            let armed_firearm = ped_is_armed_firearm(&other.ped);
+            let weapon_category = if fired_recently || is_shooting || is_fighting || armed_firearm || d <= 5.0 {
+                other
+                    .ped
                     .weapon_in_hand()
                     .ok()
                     .flatten()
-                    .and_then(|w| self.weapon_category_of(w.hash()));
+                    .and_then(|w| self.weapon_category_of(w.hash()))
+            } else {
+                None
+            };
 
-                if fired_recently
-                    || is_shooting
-                    || is_fighting
-                    || armed_firearm
-                    || weapon_category.is_some()
-                    || d <= 4.5
-                {
-                    attackers.push(AttackerObservation {
-                        distance_m: d,
-                        fired_recently,
-                        is_shooting,
-                        is_fighting,
-                        armed_firearm,
-                        weapon_category,
-                    });
-                }
+            if fired_recently
+                || is_shooting
+                || is_fighting
+                || armed_firearm
+                || weapon_category.is_some()
+                || d <= 4.5
+            {
+                attackers.push(AttackerObservation {
+                    distance_m: d,
+                    fired_recently,
+                    is_shooting,
+                    is_fighting,
+                    armed_firearm,
+                    weapon_category,
+                });
             }
         }
 
-        classify_hit_multi(on_fire, nearby_fire, delta, &attackers)
+        classify_hit_multi(false, false, delta, &attackers)
     }
 
-    fn restore_player_outfit(state: &Rc<RefCell<State>>, g: &Game<'_>, silent_if_none: bool) -> Result<()> {
+    fn restore_player_outfit(
+        state: &Rc<RefCell<State>>,
+        g: &Game<'_>,
+        silent_if_none: bool,
+    ) -> Result<()> {
         let player = g.player()?;
         let ped: Ped<'_> = *player;
         let key = PedKey::of(&ped);
@@ -562,7 +680,7 @@ impl State {
                 return Ok(());
             }
             let from_track = st.tracked.get_mut(&key).and_then(|t| {
-                t.damaged_items.clear();
+                t.item_hp.clear();
                 t.cooldown.reset();
                 t.stripped_count = 0;
                 t.original_items.take()
@@ -633,12 +751,16 @@ impl State {
     }
 }
 
-fn cycle_u8(val: u8, step: u8, max: u8) -> u8 {
-    if val >= max { 0 } else { (val + step).min(max) }
-}
-
 fn cycle_u32(val: u32, min: u32, max: u32, step: u32) -> u32 {
     if val >= max { min } else { (val + step).min(max) }
+}
+
+fn hp_detail(hp: u32) -> String {
+    if hp == 0 {
+        String::from("Instant (0 HP)")
+    } else {
+        format!("{hp} HP")
+    }
 }
 
 struct SharedMenu(Rc<RefCell<State>>);
@@ -658,16 +780,22 @@ impl SharedMenu {
                 .detail(format!("{} m", c.npc_radius_m))
                 .description("Press Select to cycle NPC scan radius (10-60 m)."),
             Row::submenu("Damage Chances (%)")
-                .description("Adjust per-weapon-category clothing tear probabilities."),
-            Row::submenu("Clothing Slots")
-                .description("Enable or disable damage individually per slot (Masks, Jewelry, Tops, etc.)."),
+                .description("Adjust per-weapon chances with instant 0% (Min) / 100% (Max)."),
+            Row::submenu("Clothing Durability (HP)")
+                .description("Separate Clothing HP pools for Jason, Lucia, and NPCs."),
+            Row::submenu("Jason Clothing Slots")
+                .description("Enable or disable individual damageable slots for Jason."),
+            Row::submenu("Lucia Clothing Slots")
+                .description("Enable or disable individual damageable slots for Lucia."),
+            Row::submenu("NPC Clothing Slots")
+                .description("Enable or disable individual damageable slots for NPCs."),
             Row::action("Priority Order")
                 .detail(c.priority.label())
                 .description("Press Select to cycle slot priority when Random Order is off."),
             Row::toggle("Random Order", c.random_order)
                 .description("Pick any enabled worn clothing piece at random."),
             Row::toggle("Damaged Before Removal", c.damaged_before_removal)
-                .description("First hit tears/frays a garment; second hit removes it."),
+                .description("First hit tears/frays a garment before removal."),
             Row::action("Hit Cooldown")
                 .detail(format!("{} ms", c.cooldown_ms))
                 .description("Press Select to cycle per-ped cooldown (500-5000 ms)."),
@@ -691,24 +819,88 @@ impl SharedMenu {
         let st = self.0.borrow();
         let c = &st.cfg;
         alloc::vec![
-            Row::action("Bladed / Sharp Melee")
+            Row::submenu(DamageCategory::BladedMelee.menu_title())
                 .detail(format!("{}%", c.chance_bladed))
-                .description("Knives, machetes, hatchets, axes, blades. Select to step +5%."),
-            Row::action("Explosions / Fire")
+                .description("Open controls for Bladed / Sharp Melee (+5%, -5%, 0% Min, 100% Max)."),
+            Row::submenu(DamageCategory::ExplosionFire.menu_title())
                 .detail(format!("{}%", c.chance_explosion))
-                .description("Explosions, grenades, rockets, fire, molotovs. Select to step +5%."),
-            Row::action("Firearms / Bullets")
+                .description("Open controls for Explosions / Fire (+5%, -5%, 0% Min, 100% Max)."),
+            Row::submenu(DamageCategory::Firearm.menu_title())
                 .detail(format!("{}%", c.chance_firearm))
-                .description("Pistols, SMGs, rifles, shotguns, snipers. Select to step +5%."),
-            Row::action("Fists / Blunt Melee")
+                .description("Open controls for Firearms / Bullets (+5%, -5%, 0% Min, 100% Max)."),
+            Row::submenu(DamageCategory::BluntMelee.menu_title())
                 .detail(format!("{}%", c.chance_blunt))
-                .description("Unarmed strikes, bats, crowbars, general combat. Select to step +5%."),
+                .description("Open controls for Fists / Blunt Melee (+5%, -5%, 0% Min, 100% Max)."),
+            Row::action("Set All to 0% (Min)")
+                .description("Instantly set all 4 damage type chances to 0%."),
+            Row::action("Set All to 100% (Max)")
+                .description("Instantly set all 4 damage type chances to 100%."),
+            Row::action("Reset All to Defaults")
+                .description("Restore default chances (45% / 55% / 20% / 15%)."),
         ]
     }
 
-    fn slots_rows(&self) -> Vec<Row> {
+    fn chance_detail_rows(&self, cat: DamageCategory) -> Vec<Row> {
+        let cur = self.0.borrow().cfg.base_chance(cat);
+        alloc::vec![
+            Row::action("Increase (+5%)")
+                .detail(format!("{cur}%"))
+                .description("Increase this damage type's chance by 5%."),
+            Row::action("Decrease (-5%)")
+                .detail(format!("{cur}%"))
+                .description("Decrease this damage type's chance by 5%."),
+            Row::action("Set to 0% (Min)")
+                .detail("0%")
+                .description("Instantly snap this damage type to 0%."),
+            Row::action("Set to 100% (Max)")
+                .detail("100%")
+                .description("Instantly snap this damage type to 100%."),
+            Row::action("Reset to Default")
+                .detail(format!("{}%", cat.default_chance()))
+                .description("Reset this damage type back to its default percentage."),
+        ]
+    }
+
+    fn hp_rows(&self) -> Vec<Row> {
         let st = self.0.borrow();
         let c = &st.cfg;
+        alloc::vec![
+            Row::submenu("Jason Clothing HP")
+                .detail(hp_detail(c.jason_clothing_hp))
+                .description("Adjust per-garment HP durability for Jason (0 = instant)."),
+            Row::submenu("Lucia Clothing HP")
+                .detail(hp_detail(c.lucia_clothing_hp))
+                .description("Adjust per-garment HP durability for Lucia (0 = instant)."),
+            Row::submenu("NPC Clothing HP")
+                .detail(hp_detail(c.npc_clothing_hp))
+                .description("Adjust per-garment HP durability for NPCs (0 = instant)."),
+        ]
+    }
+
+    fn hp_detail_rows(&self, profile: TargetProfile) -> Vec<Row> {
+        let cur = self.0.borrow().cfg.clothing_hp(profile);
+        alloc::vec![
+            Row::action("Increase (+10 HP)")
+                .detail(hp_detail(cur))
+                .description("Increase Clothing HP by 10 (up to 500 HP)."),
+            Row::action("Decrease (-10 HP)")
+                .detail(hp_detail(cur))
+                .description("Decrease Clothing HP by 10 (down to 0 = instant)."),
+            Row::action("Set to 0 HP (Instant)")
+                .detail("Instant (0 HP)")
+                .description("Remove garments in 1 hit (or 2 hits if Damaged Before Removal is ON)."),
+            Row::action("Set to 100 HP")
+                .detail("100 HP")
+                .description("High durability: garments absorb 100 HP of damage before ripping off."),
+            Row::action("Reset to Default")
+                .detail(hp_detail(profile.default_clothing_hp()))
+                .description("Restore default Clothing HP for this character."),
+        ]
+    }
+
+    fn slots_rows(&self, profile: TargetProfile) -> Vec<Row> {
+        let st = self.0.borrow();
+        let toggles = st.cfg.slots(profile);
         ClothingSlot::ALL
             .iter()
             .map(|&slot| {
@@ -721,7 +913,7 @@ impl SharedMenu {
                     }
                     _ => "Allow this clothing slot to be damaged and removed in combat.",
                 };
-                Row::toggle(slot.label(), c.slot_enabled(slot)).description(desc)
+                Row::toggle(slot.label(), toggles.enabled(slot)).description(desc)
             })
             .collect()
     }
@@ -734,8 +926,33 @@ impl SharedMenu {
         Page::new(PAGE_CHANCES, "Damage Chances (%)", self.chances_rows())
     }
 
-    fn slots_page(&self) -> Page {
-        Page::new(PAGE_SLOTS, "Clothing Slots", self.slots_rows())
+    fn chance_detail_page(&self, idx: usize) -> Page {
+        let cat = DamageCategory::ALL[idx];
+        Page::new(
+            PAGE_CHANCE_BASE + idx as u32,
+            cat.menu_title(),
+            self.chance_detail_rows(cat),
+        )
+    }
+
+    fn hp_page(&self) -> Page {
+        Page::new(PAGE_HP, "Clothing Durability (HP)", self.hp_rows())
+    }
+
+    fn hp_detail_page(&self, profile: TargetProfile, idx: u32) -> Page {
+        Page::new(
+            PAGE_HP_BASE + idx,
+            format!("{} Clothing HP", profile.label()),
+            self.hp_detail_rows(profile),
+        )
+    }
+
+    fn slots_page(&self, page_id: u32, profile: TargetProfile) -> Page {
+        Page::new(
+            page_id,
+            format!("{} Clothing Slots", profile.label()),
+            self.slots_rows(profile),
+        )
     }
 }
 
@@ -752,20 +969,27 @@ impl MenuHandler for SharedMenu {
                     0 => st.cfg.enabled = on,
                     1 => st.cfg.affect_player = on,
                     2 => st.cfg.affect_npcs = on,
-                    7 => st.cfg.random_order = on,
-                    8 => st.cfg.damaged_before_removal = on,
-                    11 => st.cfg.notify_damage = on,
-                    12 => st.cfg.notify_removal = on,
-                    13 => st.cfg.play_sfx = on,
-                    14 => st.cfg.auto_restore_on_death_reload = on,
+                    10 => st.cfg.random_order = on,
+                    11 => st.cfg.damaged_before_removal = on,
+                    14 => st.cfg.notify_damage = on,
+                    15 => st.cfg.notify_removal = on,
+                    16 => st.cfg.play_sfx = on,
+                    17 => st.cfg.auto_restore_on_death_reload = on,
                     _ => return Ok(()),
                 }
                 st.save_config(g);
             }
-            Event::Toggled { page: PAGE_SLOTS, row, on } => {
+            Event::Toggled { page, row, on }
+                if matches!(page, PAGE_SLOTS_JASON | PAGE_SLOTS_LUCIA | PAGE_SLOTS_NPC) =>
+            {
+                let profile = match page {
+                    PAGE_SLOTS_JASON => TargetProfile::Jason,
+                    PAGE_SLOTS_LUCIA => TargetProfile::Lucia,
+                    _ => TargetProfile::Npc,
+                };
                 if let Some(&slot) = ClothingSlot::ALL.get(row) {
                     let mut st = self.0.borrow_mut();
-                    st.cfg.set_slot_enabled(slot, on);
+                    st.cfg.slots_mut(profile).set(slot, on);
                     st.save_config(g);
                 }
             }
@@ -780,13 +1004,12 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                4 => {
-                    menu.push(self.chances_page());
-                }
-                5 => {
-                    menu.push(self.slots_page());
-                }
-                6 => {
+                4 => menu.push(self.chances_page()),
+                5 => menu.push(self.hp_page()),
+                6 => menu.push(self.slots_page(PAGE_SLOTS_JASON, TargetProfile::Jason)),
+                7 => menu.push(self.slots_page(PAGE_SLOTS_LUCIA, TargetProfile::Lucia)),
+                8 => menu.push(self.slots_page(PAGE_SLOTS_NPC, TargetProfile::Npc)),
+                9 => {
                     {
                         let mut st = self.0.borrow_mut();
                         let next = (st.cfg.priority.as_index() + 1) % PriorityPreset::ALL.len();
@@ -797,7 +1020,7 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                9 => {
+                12 => {
                     {
                         let mut st = self.0.borrow_mut();
                         st.cfg.cooldown_ms = cycle_u32(st.cfg.cooldown_ms, 500, 5000, 500);
@@ -807,7 +1030,7 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                10 => {
+                13 => {
                     {
                         let mut st = self.0.borrow_mut();
                         st.cfg.min_damage_hp = cycle_u32(st.cfg.min_damage_hp, 1, 25, 2);
@@ -817,25 +1040,103 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                15 => {
+                18 => {
                     State::restore_player_outfit(&self.0, g, false)?;
                 }
                 _ => {}
             },
-            Event::Selected { page: PAGE_CHANCES, row } => {
+            Event::Selected { page: PAGE_CHANCES, row } => match row {
+                0..=3 => menu.push(self.chance_detail_page(row)),
+                4 => {
+                    {
+                        let mut st = self.0.borrow_mut();
+                        for cat in DamageCategory::ALL {
+                            st.cfg.set_chance(cat, 0);
+                        }
+                        st.save_config(g);
+                    }
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.chances_rows());
+                    }
+                }
+                5 => {
+                    {
+                        let mut st = self.0.borrow_mut();
+                        for cat in DamageCategory::ALL {
+                            st.cfg.set_chance(cat, 100);
+                        }
+                        st.save_config(g);
+                    }
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.chances_rows());
+                    }
+                }
+                6 => {
+                    {
+                        let mut st = self.0.borrow_mut();
+                        for cat in DamageCategory::ALL {
+                            st.cfg.set_chance(cat, cat.default_chance());
+                        }
+                        st.save_config(g);
+                    }
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.chances_rows());
+                    }
+                }
+                _ => {}
+            },
+            Event::Selected { page, row }
+                if (PAGE_CHANCE_BASE..PAGE_CHANCE_BASE + 4).contains(&page) =>
+            {
+                let cat = DamageCategory::ALL[(page - PAGE_CHANCE_BASE) as usize];
                 {
                     let mut st = self.0.borrow_mut();
-                    match row {
-                        0 => st.cfg.chance_bladed = cycle_u8(st.cfg.chance_bladed, 5, 100),
-                        1 => st.cfg.chance_explosion = cycle_u8(st.cfg.chance_explosion, 5, 100),
-                        2 => st.cfg.chance_firearm = cycle_u8(st.cfg.chance_firearm, 5, 100),
-                        3 => st.cfg.chance_blunt = cycle_u8(st.cfg.chance_blunt, 5, 100),
-                        _ => return Ok(()),
-                    }
+                    let cur = st.cfg.base_chance(cat);
+                    let next = match row {
+                        0 => cur.saturating_add(5).min(100),
+                        1 => cur.saturating_sub(5),
+                        2 => 0,
+                        3 => 100,
+                        4 => cat.default_chance(),
+                        _ => cur,
+                    };
+                    st.cfg.set_chance(cat, next);
                     st.save_config(g);
                 }
                 if let Some(p) = menu.page_mut() {
-                    p.set_rows(self.chances_rows());
+                    p.set_rows(self.chance_detail_rows(cat));
+                }
+            }
+            Event::Selected { page: PAGE_HP, row } => match row {
+                0 => menu.push(self.hp_detail_page(TargetProfile::Jason, 0)),
+                1 => menu.push(self.hp_detail_page(TargetProfile::Lucia, 1)),
+                2 => menu.push(self.hp_detail_page(TargetProfile::Npc, 2)),
+                _ => {}
+            },
+            Event::Selected { page, row }
+                if (PAGE_HP_BASE..PAGE_HP_BASE + 3).contains(&page) =>
+            {
+                let profile = match page - PAGE_HP_BASE {
+                    0 => TargetProfile::Jason,
+                    1 => TargetProfile::Lucia,
+                    _ => TargetProfile::Npc,
+                };
+                {
+                    let mut st = self.0.borrow_mut();
+                    let cur = st.cfg.clothing_hp(profile);
+                    let next = match row {
+                        0 => cur.saturating_add(10).min(500),
+                        1 => cur.saturating_sub(10),
+                        2 => 0,
+                        3 => 100,
+                        4 => profile.default_clothing_hp(),
+                        _ => cur,
+                    };
+                    st.cfg.set_clothing_hp(profile, next);
+                    st.save_config(g);
+                }
+                if let Some(p) = menu.page_mut() {
+                    p.set_rows(self.hp_detail_rows(profile));
                 }
             }
             _ => {}
@@ -857,13 +1158,40 @@ fn load_config(m: &mut Mod) -> Config {
     if let Some(s) = m.setting("priority") { cfg.priority = PriorityPreset::from_key(s); }
     if let Some(b) = m.setting_bool("random_order") { cfg.random_order = b; }
     if let Some(b) = m.setting_bool("damaged_before_removal") { cfg.damaged_before_removal = b; }
-    // Legacy `strip_underwear` key still honored if `slot_underwear` isn't explicitly set.
-    if let Some(b) = m.setting_bool("strip_underwear") { cfg.slot_underwear = b; }
+
+    // Legacy shared `clothing_hp` fallback, then per-profile overrides.
+    if let Some(n) = m.setting_u64("clothing_hp") {
+        let hp = n as u32;
+        cfg.jason_clothing_hp = hp;
+        cfg.lucia_clothing_hp = hp;
+        cfg.npc_clothing_hp = hp;
+    }
+    if let Some(n) = m.setting_u64("jason_clothing_hp") { cfg.jason_clothing_hp = n as u32; }
+    if let Some(n) = m.setting_u64("lucia_clothing_hp") { cfg.lucia_clothing_hp = n as u32; }
+    if let Some(n) = m.setting_u64("npc_clothing_hp") { cfg.npc_clothing_hp = n as u32; }
+
+    // Legacy shared `strip_underwear` & `slot_*` fallback, then per-profile overrides.
+    if let Some(b) = m.setting_bool("strip_underwear") {
+        cfg.jason_slots.underwear = b;
+        cfg.lucia_slots.underwear = b;
+        cfg.npc_slots.underwear = b;
+    }
     for slot in ClothingSlot::ALL {
-        if let Some(b) = m.setting_bool(slot.setting_key()) {
-            cfg.set_slot_enabled(slot, b);
+        if let Some(b) = m.setting_bool(slot.legacy_key()) {
+            cfg.jason_slots.set(slot, b);
+            cfg.lucia_slots.set(slot, b);
+            cfg.npc_slots.set(slot, b);
         }
     }
+    for profile in [TargetProfile::Jason, TargetProfile::Lucia, TargetProfile::Npc] {
+        for slot in ClothingSlot::ALL {
+            let key = slot.profile_key(profile);
+            if let Some(b) = m.setting_bool(&key) {
+                cfg.slots_mut(profile).set(slot, b);
+            }
+        }
+    }
+
     if let Some(s) = m.setting("excluded_hashes") {
         cfg.excluded_hashes = parse_hex_hash_list(s);
     }
@@ -887,7 +1215,9 @@ fn register(m: &mut Mod) {
 
     // Unbound hotkey action for restoring the player's outfit.
     let st_restore = state.clone();
-    m.unbound_action("restore_outfit", move |g| State::restore_player_outfit(&st_restore, g, false));
+    m.unbound_action("restore_outfit", move |g| {
+        State::restore_player_outfit(&st_restore, g, false)
+    });
 
     // Death / respawn / reload observer for Auto-Restore on Death / Reload.
     let st_ev = state.clone();

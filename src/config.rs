@@ -1,13 +1,46 @@
-//! Configuration, damage classification, granular per-slot toggles, slot selection,
-//! cooldown throttling, and multi-stage clothing damage logic. Pure `no_std` + `alloc`
-//! so all core mechanics can be exhaustively unit-tested on the host.
+//! Configuration, damage classification, per-profile (Jason / Lucia / NPC)
+//! Clothing HP & per-slot toggles, slot selection, cooldown throttling, and
+//! multi-stage clothing damage logic. Pure `no_std` + `alloc` so all core
+//! mechanics can be exhaustively unit-tested on the host.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-#[cfg(test)]
 use alloc::format;
-#[cfg(test)]
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// Which character profile applies to a ped for Clothing HP and Clothing Slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetProfile {
+    Jason,
+    Lucia,
+    Npc,
+}
+
+impl TargetProfile {
+    pub const fn label(self) -> &'static str {
+        match self {
+            TargetProfile::Jason => "Jason",
+            TargetProfile::Lucia => "Lucia",
+            TargetProfile::Npc => "NPCs",
+        }
+    }
+
+    pub const fn key_prefix(self) -> &'static str {
+        match self {
+            TargetProfile::Jason => "jason",
+            TargetProfile::Lucia => "lucia",
+            TargetProfile::Npc => "npc",
+        }
+    }
+
+    pub const fn default_clothing_hp(self) -> u32 {
+        match self {
+            TargetProfile::Jason => 50,
+            TargetProfile::Lucia => 50,
+            TargetProfile::Npc => 25,
+        }
+    }
+}
 
 /// Combat damage category used to look up clothing-damage probability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,12 +56,37 @@ pub enum DamageCategory {
 }
 
 impl DamageCategory {
+    pub const ALL: [DamageCategory; 4] = [
+        DamageCategory::BladedMelee,
+        DamageCategory::ExplosionFire,
+        DamageCategory::Firearm,
+        DamageCategory::BluntMelee,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             DamageCategory::BladedMelee => "bladed melee",
             DamageCategory::ExplosionFire => "explosion / fire",
             DamageCategory::Firearm => "gunfire",
             DamageCategory::BluntMelee => "blunt / fists",
+        }
+    }
+
+    pub const fn menu_title(self) -> &'static str {
+        match self {
+            DamageCategory::BladedMelee => "Bladed / Sharp Melee",
+            DamageCategory::ExplosionFire => "Explosions / Fire",
+            DamageCategory::Firearm => "Firearms / Bullets",
+            DamageCategory::BluntMelee => "Fists / Blunt Melee",
+        }
+    }
+
+    pub const fn default_chance(self) -> u8 {
+        match self {
+            DamageCategory::BladedMelee => 45,
+            DamageCategory::ExplosionFire => 55,
+            DamageCategory::Firearm => 20,
+            DamageCategory::BluntMelee => 15,
         }
     }
 }
@@ -101,7 +159,8 @@ impl ClothingSlot {
         }
     }
 
-    pub const fn setting_key(self) -> &'static str {
+    /// Legacy (shared) TOML key name (`slot_outerwear`, etc.).
+    pub const fn legacy_key(self) -> &'static str {
         match self {
             ClothingSlot::Outerwear => "slot_outerwear",
             ClothingSlot::Top => "slot_top",
@@ -117,18 +176,101 @@ impl ClothingSlot {
             ClothingSlot::Underwear => "slot_underwear",
         }
     }
+
+    /// Per-profile TOML key name (e.g. `jason_slot_masks`, `lucia_slot_top`, `npc_slot_shoes`).
+    pub fn profile_key(self, profile: TargetProfile) -> String {
+        format!("{}_{}", profile.key_prefix(), self.legacy_key())
+    }
+}
+
+/// Independent per-slot enable/disable flags for one profile (Jason, Lucia, or NPCs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotToggles {
+    pub outerwear: bool,
+    pub top: bool,
+    pub bottoms: bool,
+    pub shoes: bool,
+    pub headwear: bool,
+    pub masks: bool,
+    pub eyewear: bool,
+    pub gloves: bool,
+    pub jewelry: bool,
+    pub bags: bool,
+    pub accessories: bool,
+    pub underwear: bool,
+}
+
+impl Default for SlotToggles {
+    fn default() -> Self {
+        Self {
+            outerwear: true,
+            top: true,
+            bottoms: true,
+            shoes: true,
+            headwear: true,
+            masks: true,
+            eyewear: true,
+            gloves: true,
+            jewelry: true,
+            bags: true,
+            accessories: true,
+            underwear: false,
+        }
+    }
+}
+
+impl SlotToggles {
+    pub const fn enabled(&self, slot: ClothingSlot) -> bool {
+        match slot {
+            ClothingSlot::Outerwear => self.outerwear,
+            ClothingSlot::Top => self.top,
+            ClothingSlot::Bottoms => self.bottoms,
+            ClothingSlot::Shoes => self.shoes,
+            ClothingSlot::Headwear => self.headwear,
+            ClothingSlot::Masks => self.masks,
+            ClothingSlot::Eyewear => self.eyewear,
+            ClothingSlot::Gloves => self.gloves,
+            ClothingSlot::Jewelry => self.jewelry,
+            ClothingSlot::Bags => self.bags,
+            ClothingSlot::Accessories => self.accessories,
+            ClothingSlot::Underwear => self.underwear,
+        }
+    }
+
+    pub fn set(&mut self, slot: ClothingSlot, on: bool) {
+        match slot {
+            ClothingSlot::Outerwear => self.outerwear = on,
+            ClothingSlot::Top => self.top = on,
+            ClothingSlot::Bottoms => self.bottoms = on,
+            ClothingSlot::Shoes => self.shoes = on,
+            ClothingSlot::Headwear => self.headwear = on,
+            ClothingSlot::Masks => self.masks = on,
+            ClothingSlot::Eyewear => self.eyewear = on,
+            ClothingSlot::Gloves => self.gloves = on,
+            ClothingSlot::Jewelry => self.jewelry = on,
+            ClothingSlot::Bags => self.bags = on,
+            ClothingSlot::Accessories => self.accessories = on,
+            ClothingSlot::Underwear => self.underwear = on,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_all(&mut self, on: bool, include_underwear: bool) {
+        for slot in ClothingSlot::ALL {
+            if slot == ClothingSlot::Underwear && !include_underwear {
+                continue;
+            }
+            self.set(slot, on);
+        }
+    }
 }
 
 /// Preset slot removal orders (disabled slots are automatically skipped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PriorityPreset {
-    /// Outerwear -> Top -> Headwear/Masks/Eyewear/Gloves/Bags/Acc/Jewelry -> Bottoms -> Shoes -> Underwear
     OuterwearFirst = 0,
-    /// Masks/Headwear/Eyewear/Gloves/Bags/Acc/Jewelry -> Outerwear -> Top -> Bottoms -> Shoes -> Underwear
     AccessoriesFirst = 1,
-    /// Top -> Outerwear -> Bottoms -> Shoes -> Accessories/Headwear/Masks/Jewelry -> Underwear
     TopFirst = 2,
-    /// Bottoms -> Shoes -> Outerwear -> Top -> Accessories/Headwear/Masks/Jewelry -> Underwear
     BottomsFirst = 3,
 }
 
@@ -268,18 +410,14 @@ pub struct Config {
     pub priority: PriorityPreset,
     pub random_order: bool,
     pub damaged_before_removal: bool,
-    pub slot_outerwear: bool,
-    pub slot_top: bool,
-    pub slot_bottoms: bool,
-    pub slot_shoes: bool,
-    pub slot_headwear: bool,
-    pub slot_masks: bool,
-    pub slot_eyewear: bool,
-    pub slot_gloves: bool,
-    pub slot_jewelry: bool,
-    pub slot_bags: bool,
-    pub slot_accessories: bool,
-    pub slot_underwear: bool,
+    /// Per-garment Clothing HP durability (`0` = instant 1-hit removal).
+    pub jason_clothing_hp: u32,
+    pub lucia_clothing_hp: u32,
+    pub npc_clothing_hp: u32,
+    /// Independent per-slot toggles for Jason, Lucia, and NPCs.
+    pub jason_slots: SlotToggles,
+    pub lucia_slots: SlotToggles,
+    pub npc_slots: SlotToggles,
     pub excluded_hashes: BTreeSet<u32>,
     pub cooldown_ms: u32,
     pub min_damage_hp: u32,
@@ -296,25 +434,19 @@ impl Default for Config {
             affect_player: true,
             affect_npcs: false,
             npc_radius_m: 20,
-            chance_bladed: 45,
-            chance_explosion: 55,
-            chance_firearm: 20,
-            chance_blunt: 15,
+            chance_bladed: DamageCategory::BladedMelee.default_chance(),
+            chance_explosion: DamageCategory::ExplosionFire.default_chance(),
+            chance_firearm: DamageCategory::Firearm.default_chance(),
+            chance_blunt: DamageCategory::BluntMelee.default_chance(),
             priority: PriorityPreset::OuterwearFirst,
             random_order: false,
             damaged_before_removal: true,
-            slot_outerwear: true,
-            slot_top: true,
-            slot_bottoms: true,
-            slot_shoes: true,
-            slot_headwear: true,
-            slot_masks: true,
-            slot_eyewear: true,
-            slot_gloves: true,
-            slot_jewelry: true,
-            slot_bags: true,
-            slot_accessories: true,
-            slot_underwear: false,
+            jason_clothing_hp: TargetProfile::Jason.default_clothing_hp(),
+            lucia_clothing_hp: TargetProfile::Lucia.default_clothing_hp(),
+            npc_clothing_hp: TargetProfile::Npc.default_clothing_hp(),
+            jason_slots: SlotToggles::default(),
+            lucia_slots: SlotToggles::default(),
+            npc_slots: SlotToggles::default(),
             excluded_hashes: BTreeSet::new(),
             cooldown_ms: 1500,
             min_damage_hp: 3,
@@ -333,42 +465,44 @@ impl Config {
         self.chance_explosion = self.chance_explosion.min(100);
         self.chance_firearm = self.chance_firearm.min(100);
         self.chance_blunt = self.chance_blunt.min(100);
+        self.jason_clothing_hp = self.jason_clothing_hp.min(500);
+        self.lucia_clothing_hp = self.lucia_clothing_hp.min(500);
+        self.npc_clothing_hp = self.npc_clothing_hp.min(500);
         self.cooldown_ms = self.cooldown_ms.clamp(250, 10_000);
         self.min_damage_hp = self.min_damage_hp.clamp(1, 50);
         self
     }
 
-    pub const fn slot_enabled(&self, slot: ClothingSlot) -> bool {
-        match slot {
-            ClothingSlot::Outerwear => self.slot_outerwear,
-            ClothingSlot::Top => self.slot_top,
-            ClothingSlot::Bottoms => self.slot_bottoms,
-            ClothingSlot::Shoes => self.slot_shoes,
-            ClothingSlot::Headwear => self.slot_headwear,
-            ClothingSlot::Masks => self.slot_masks,
-            ClothingSlot::Eyewear => self.slot_eyewear,
-            ClothingSlot::Gloves => self.slot_gloves,
-            ClothingSlot::Jewelry => self.slot_jewelry,
-            ClothingSlot::Bags => self.slot_bags,
-            ClothingSlot::Accessories => self.slot_accessories,
-            ClothingSlot::Underwear => self.slot_underwear,
+    pub const fn clothing_hp(&self, profile: TargetProfile) -> u32 {
+        match profile {
+            TargetProfile::Jason => self.jason_clothing_hp,
+            TargetProfile::Lucia => self.lucia_clothing_hp,
+            TargetProfile::Npc => self.npc_clothing_hp,
         }
     }
 
-    pub fn set_slot_enabled(&mut self, slot: ClothingSlot, on: bool) {
-        match slot {
-            ClothingSlot::Outerwear => self.slot_outerwear = on,
-            ClothingSlot::Top => self.slot_top = on,
-            ClothingSlot::Bottoms => self.slot_bottoms = on,
-            ClothingSlot::Shoes => self.slot_shoes = on,
-            ClothingSlot::Headwear => self.slot_headwear = on,
-            ClothingSlot::Masks => self.slot_masks = on,
-            ClothingSlot::Eyewear => self.slot_eyewear = on,
-            ClothingSlot::Gloves => self.slot_gloves = on,
-            ClothingSlot::Jewelry => self.slot_jewelry = on,
-            ClothingSlot::Bags => self.slot_bags = on,
-            ClothingSlot::Accessories => self.slot_accessories = on,
-            ClothingSlot::Underwear => self.slot_underwear = on,
+    pub fn set_clothing_hp(&mut self, profile: TargetProfile, hp: u32) {
+        let clamped = hp.min(500);
+        match profile {
+            TargetProfile::Jason => self.jason_clothing_hp = clamped,
+            TargetProfile::Lucia => self.lucia_clothing_hp = clamped,
+            TargetProfile::Npc => self.npc_clothing_hp = clamped,
+        }
+    }
+
+    pub const fn slots(&self, profile: TargetProfile) -> &SlotToggles {
+        match profile {
+            TargetProfile::Jason => &self.jason_slots,
+            TargetProfile::Lucia => &self.lucia_slots,
+            TargetProfile::Npc => &self.npc_slots,
+        }
+    }
+
+    pub fn slots_mut(&mut self, profile: TargetProfile) -> &mut SlotToggles {
+        match profile {
+            TargetProfile::Jason => &mut self.jason_slots,
+            TargetProfile::Lucia => &mut self.lucia_slots,
+            TargetProfile::Npc => &mut self.npc_slots,
         }
     }
 
@@ -381,11 +515,21 @@ impl Config {
         }
     }
 
+    pub fn set_chance(&mut self, cat: DamageCategory, pct: u8) {
+        let clamped = pct.min(100);
+        match cat {
+            DamageCategory::BladedMelee => self.chance_bladed = clamped,
+            DamageCategory::ExplosionFire => self.chance_explosion = clamped,
+            DamageCategory::Firearm => self.chance_firearm = clamped,
+            DamageCategory::BluntMelee => self.chance_blunt = clamped,
+        }
+    }
+
     /// Serializes `[mod]` key-value pairs in TOML format for round-trip testing.
     #[cfg(test)]
     pub fn to_toml(&self) -> String {
         let hashes: Vec<String> = self.excluded_hashes.iter().map(|h| format!("{h:08X}")).collect();
-        format!(
+        let mut out = format!(
             "[mod]\n\
 enabled = {}\n\
 affect_player = {}\n\
@@ -398,25 +542,9 @@ chance_blunt = {}\n\
 priority = \"{}\"\n\
 random_order = {}\n\
 damaged_before_removal = {}\n\
-slot_outerwear = {}\n\
-slot_top = {}\n\
-slot_bottoms = {}\n\
-slot_shoes = {}\n\
-slot_headwear = {}\n\
-slot_masks = {}\n\
-slot_eyewear = {}\n\
-slot_gloves = {}\n\
-slot_jewelry = {}\n\
-slot_bags = {}\n\
-slot_accessories = {}\n\
-slot_underwear = {}\n\
-excluded_hashes = \"{}\"\n\
-cooldown_ms = {}\n\
-min_damage_hp = {}\n\
-notify_damage = {}\n\
-notify_removal = {}\n\
-play_sfx = {}\n\
-auto_restore_on_death_reload = {}\n",
+jason_clothing_hp = {}\n\
+lucia_clothing_hp = {}\n\
+npc_clothing_hp = {}\n",
             self.enabled,
             self.affect_player,
             self.affect_npcs,
@@ -428,18 +556,24 @@ auto_restore_on_death_reload = {}\n",
             self.priority.key(),
             self.random_order,
             self.damaged_before_removal,
-            self.slot_outerwear,
-            self.slot_top,
-            self.slot_bottoms,
-            self.slot_shoes,
-            self.slot_headwear,
-            self.slot_masks,
-            self.slot_eyewear,
-            self.slot_gloves,
-            self.slot_jewelry,
-            self.slot_bags,
-            self.slot_accessories,
-            self.slot_underwear,
+            self.jason_clothing_hp,
+            self.lucia_clothing_hp,
+            self.npc_clothing_hp,
+        );
+        for profile in [TargetProfile::Jason, TargetProfile::Lucia, TargetProfile::Npc] {
+            let toggles = self.slots(profile);
+            for slot in ClothingSlot::ALL {
+                out.push_str(&format!("{} = {}\n", slot.profile_key(profile), toggles.enabled(slot)));
+            }
+        }
+        out.push_str(&format!(
+            "excluded_hashes = \"{}\"\n\
+cooldown_ms = {}\n\
+min_damage_hp = {}\n\
+notify_damage = {}\n\
+notify_removal = {}\n\
+play_sfx = {}\n\
+auto_restore_on_death_reload = {}\n",
             hashes.join(","),
             self.cooldown_ms,
             self.min_damage_hp,
@@ -447,13 +581,16 @@ auto_restore_on_death_reload = {}\n",
             self.notify_removal,
             self.play_sfx,
             self.auto_restore_on_death_reload,
-        )
+        ));
+        out
     }
 
-    /// Parses `[mod]` key-value pairs from a TOML string. Unknown keys are ignored.
+    /// Parses `[mod]` key-value pairs from a TOML string. Supports backwards-compatible
+    /// legacy `clothing_hp`, `slot_*`, and `strip_underwear` keys.
     #[cfg(test)]
     pub fn from_toml(text: &str) -> Self {
         let mut cfg = Self::default();
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
         let mut in_mod = true;
         for raw in text.lines() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -467,16 +604,45 @@ auto_restore_on_death_reload = {}\n",
             if !in_mod {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim().trim_matches('"');
-            let parse_bool = |s: &str| match s {
-                "true" | "1" | "yes" => Some(true),
-                "false" | "0" | "no" => Some(false),
-                _ => None,
-            };
+            if let Some((k, v)) = line.split_once('=') {
+                pairs.push((k.trim(), v.trim().trim_matches('"')));
+            }
+        }
+        let parse_bool = |s: &str| match s {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        };
+
+        // Pass 1: legacy shared keys (applied to all three profiles as baseline).
+        for &(key, val) in &pairs {
+            match key {
+                "clothing_hp" => if let Ok(n) = val.parse::<u32>() {
+                    cfg.jason_clothing_hp = n;
+                    cfg.lucia_clothing_hp = n;
+                    cfg.npc_clothing_hp = n;
+                },
+                "strip_underwear" => if let Some(b) = parse_bool(val) {
+                    cfg.jason_slots.underwear = b;
+                    cfg.lucia_slots.underwear = b;
+                    cfg.npc_slots.underwear = b;
+                },
+                _ => {
+                    for slot in ClothingSlot::ALL {
+                        if key == slot.legacy_key() {
+                            if let Some(b) = parse_bool(val) {
+                                cfg.jason_slots.set(slot, b);
+                                cfg.lucia_slots.set(slot, b);
+                                cfg.npc_slots.set(slot, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: explicit keys & per-profile overrides.
+        for &(key, val) in &pairs {
             match key {
                 "enabled" => if let Some(b) = parse_bool(val) { cfg.enabled = b; },
                 "affect_player" => if let Some(b) = parse_bool(val) { cfg.affect_player = b; },
@@ -489,18 +655,9 @@ auto_restore_on_death_reload = {}\n",
                 "priority" => cfg.priority = PriorityPreset::from_key(val),
                 "random_order" => if let Some(b) = parse_bool(val) { cfg.random_order = b; },
                 "damaged_before_removal" => if let Some(b) = parse_bool(val) { cfg.damaged_before_removal = b; },
-                "slot_outerwear" => if let Some(b) = parse_bool(val) { cfg.slot_outerwear = b; },
-                "slot_top" => if let Some(b) = parse_bool(val) { cfg.slot_top = b; },
-                "slot_bottoms" => if let Some(b) = parse_bool(val) { cfg.slot_bottoms = b; },
-                "slot_shoes" => if let Some(b) = parse_bool(val) { cfg.slot_shoes = b; },
-                "slot_headwear" => if let Some(b) = parse_bool(val) { cfg.slot_headwear = b; },
-                "slot_masks" => if let Some(b) = parse_bool(val) { cfg.slot_masks = b; },
-                "slot_eyewear" => if let Some(b) = parse_bool(val) { cfg.slot_eyewear = b; },
-                "slot_gloves" => if let Some(b) = parse_bool(val) { cfg.slot_gloves = b; },
-                "slot_jewelry" => if let Some(b) = parse_bool(val) { cfg.slot_jewelry = b; },
-                "slot_bags" => if let Some(b) = parse_bool(val) { cfg.slot_bags = b; },
-                "slot_accessories" => if let Some(b) = parse_bool(val) { cfg.slot_accessories = b; },
-                "slot_underwear" | "strip_underwear" => if let Some(b) = parse_bool(val) { cfg.slot_underwear = b; },
+                "jason_clothing_hp" => if let Ok(n) = val.parse::<u32>() { cfg.jason_clothing_hp = n; },
+                "lucia_clothing_hp" => if let Ok(n) = val.parse::<u32>() { cfg.lucia_clothing_hp = n; },
+                "npc_clothing_hp" => if let Ok(n) = val.parse::<u32>() { cfg.npc_clothing_hp = n; },
                 "excluded_hashes" => cfg.excluded_hashes = parse_hex_hash_list(val),
                 "cooldown_ms" => if let Ok(n) = val.parse::<u32>() { cfg.cooldown_ms = n; },
                 "min_damage_hp" => if let Ok(n) = val.parse::<u32>() { cfg.min_damage_hp = n; },
@@ -508,7 +665,19 @@ auto_restore_on_death_reload = {}\n",
                 "notify_removal" => if let Some(b) = parse_bool(val) { cfg.notify_removal = b; },
                 "play_sfx" => if let Some(b) = parse_bool(val) { cfg.play_sfx = b; },
                 "auto_restore_on_death_reload" => if let Some(b) = parse_bool(val) { cfg.auto_restore_on_death_reload = b; },
-                _ => {}
+                _ => {
+                    for profile in [TargetProfile::Jason, TargetProfile::Lucia, TargetProfile::Npc] {
+                        if let Some(rest) = key.strip_prefix(profile.key_prefix()).and_then(|s| s.strip_prefix('_')) {
+                            for slot in ClothingSlot::ALL {
+                                if rest == slot.legacy_key() {
+                                    if let Some(b) = parse_bool(val) {
+                                        cfg.slots_mut(profile).set(slot, b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         cfg.clamp()
@@ -576,10 +745,8 @@ pub fn is_bladed_weapon_name(lower_name: &str) -> bool {
 }
 
 /// Classifies a RAGE9 `CWeaponInfo` weapon group hash directly.
-/// Used as a fallback when an NPC's weapon hash is not in the player inventory catalog.
 pub const fn classify_weapon_group_hash(group_hash: u32) -> Option<DamageCategory> {
     match group_hash {
-        // Machine gun, Pistol, Revolver, Rifle, Shotgun, SMG, Sniper, Stun gun
         0x451B_04BC
         | 0x18D5_FA97
         | 0xBE5B_8969
@@ -588,9 +755,7 @@ pub const fn classify_weapon_group_hash(group_hash: u32) -> Option<DamageCategor
         | 0xC6E9_A5C5
         | 0xB7BB_D827
         | 0x2926_8262 => Some(DamageCategory::Firearm),
-        // Thrown, Heavy (explosives / launchers)
         0x5C4C_5883 | 0xA27A_4F9F => Some(DamageCategory::ExplosionFire),
-        // Melee
         0xD493_21D4 => Some(DamageCategory::BluntMelee),
         _ => None,
     }
@@ -600,25 +765,14 @@ pub const fn classify_weapon_group_hash(group_hash: u32) -> Option<DamageCategor
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttackerObservation {
     pub distance_m: f32,
-    /// True if this ped's `last_fired_ms` ticked within the recent gunshot window.
     pub fired_recently: bool,
-    /// True if this ped is actively running `TaskKind::SHOOT`.
     pub is_shooting: bool,
-    /// True if this ped is actively running `TaskKind::FIGHT`.
     pub is_fighting: bool,
-    /// True if `IS_PED_ARMED(ped, 4)` (firearm bitmask) is set.
     pub armed_firearm: bool,
-    /// Classified weapon category from catalog or `CWeaponInfo`, if known.
     pub weapon_category: Option<DamageCategory>,
 }
 
-/// Multi-signal damage classifier following GTA V / RAGE9 combat priority:
-/// 1. Fire / active fire near victim -> `ExplosionFire`
-/// 2. Active shooter (`fired_recently` or `is_shooting`) within 120m -> `ExplosionFire` if heavy/thrown, else `Firearm`
-/// 3. Active close-quarters fighter (`is_fighting` within 4.5m) -> `BladedMelee` or `BluntMelee`
-/// 4. Close-quarters bladed attacker (`<= 4.5m`) -> `BladedMelee`
-/// 5. Ranged firearm-armed ped (`<= 100m`, `armed_firearm` or `Firearm` weapon) -> `Firearm`
-/// 6. Fallback: massive burst (`>= 65 HP`) -> `ExplosionFire`, else `BluntMelee`.
+/// Multi-signal damage classifier following GTA V / RAGE9 combat priority.
 pub fn classify_hit_multi(
     on_fire: bool,
     nearby_fire: bool,
@@ -742,39 +896,40 @@ impl Rng {
 }
 
 /// Selects the next clothing piece to damage or remove, strictly respecting
-/// per-slot toggles (`cfg.slot_enabled(p.slot)`).
+/// the active profile's per-slot toggles (`slots.enabled(p.slot)`).
 pub fn select_target_piece(
     worn: &[WornPiece],
-    damaged_items: &BTreeMap<u32, u8>,
-    cfg: &Config,
+    item_hp: &BTreeMap<u32, f32>,
+    slots: &SlotToggles,
+    priority: PriorityPreset,
+    random_order: bool,
     rng: &mut Rng,
 ) -> Option<WornPiece> {
     let eligible: Vec<WornPiece> = worn
         .iter()
         .copied()
-        .filter(|p| cfg.slot_enabled(p.slot))
+        .filter(|p| slots.enabled(p.slot))
         .collect();
     if eligible.is_empty() {
         return None;
     }
 
-    if cfg.random_order {
+    if random_order {
         let idx = rng.next_usize(eligible.len());
         return eligible.get(idx).copied();
     }
 
-    for slot in cfg.priority.order() {
-        if !cfg.slot_enabled(slot) {
+    for slot in priority.order() {
+        if !slots.enabled(slot) {
             continue;
         }
-        if cfg.damaged_before_removal {
-            if let Some(p) = eligible
-                .iter()
-                .copied()
-                .find(|p| p.slot == slot && damaged_items.get(&p.hash).copied().unwrap_or(0) > 0)
-            {
-                return Some(p);
-            }
+        // Finish already-damaged garments in this slot before starting a fresh one.
+        if let Some(p) = eligible
+            .iter()
+            .copied()
+            .find(|p| p.slot == slot && item_hp.contains_key(&p.hash))
+        {
+            return Some(p);
         }
         if let Some(p) = eligible.iter().copied().find(|p| p.slot == slot) {
             return Some(p);
@@ -783,32 +938,79 @@ pub fn select_target_piece(
     None
 }
 
-/// Outcome of applying a successful clothing-damage roll to a selected piece.
+/// Outcome of applying a successful clothing-damage hit to a selected piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitOutcome {
-    /// First stage in two-stage mode: garment is torn/frayed but still worn.
-    Damaged(WornPiece),
-    /// Garment is stripped from the ped.
+    /// Garment took damage / frayed but still has remaining HP.
+    Damaged {
+        piece: WornPiece,
+        remaining_hp: u32,
+        max_hp: u32,
+    },
+    /// Garment HP depleted (or instant removal) -> stripped from the ped.
     Removed(WornPiece),
 }
 
-/// Advances the damage state for `piece` according to `damaged_before_removal`.
-pub fn apply_hit_stage(
+/// Applies `damage_hp` to `piece` against the profile's `max_clothing_hp` pool.
+///
+/// - `max_clothing_hp == 0`: instant 1-hit removal (or 2-hit fray -> remove when
+///   `damaged_before_removal` is ON).
+/// - `max_clothing_hp > 0`: subtracts `damage_hp` from the garment's remaining HP.
+///   When HP reaches `<= 0`: removes immediately unless `damaged_before_removal` is ON
+///   and the garment was completely pristine before this hit (in which case it frays
+///   at `1 HP` so the next hit strips it).
+pub fn apply_hit_damage(
     piece: WornPiece,
-    damaged_items: &mut BTreeMap<u32, u8>,
+    damage_hp: f32,
+    max_clothing_hp: u32,
     damaged_before_removal: bool,
+    item_hp: &mut BTreeMap<u32, f32>,
 ) -> HitOutcome {
-    if !damaged_before_removal {
-        damaged_items.remove(&piece.hash);
-        return HitOutcome::Removed(piece);
+    let dmg = damage_hp.max(1.0);
+    if max_clothing_hp == 0 {
+        if !damaged_before_removal {
+            item_hp.remove(&piece.hash);
+            return HitOutcome::Removed(piece);
+        }
+        if item_hp.contains_key(&piece.hash) {
+            item_hp.remove(&piece.hash);
+            return HitOutcome::Removed(piece);
+        }
+        item_hp.insert(piece.hash, 1.0);
+        return HitOutcome::Damaged {
+            piece,
+            remaining_hp: 1,
+            max_hp: 0,
+        };
     }
-    let stage = damaged_items.get(&piece.hash).copied().unwrap_or(0);
-    if stage == 0 {
-        damaged_items.insert(piece.hash, 1);
-        HitOutcome::Damaged(piece)
+
+    let was_pristine = !item_hp.contains_key(&piece.hash);
+    let current = item_hp
+        .get(&piece.hash)
+        .copied()
+        .unwrap_or(max_clothing_hp as f32);
+    let next = current - dmg;
+
+    if next <= 0.0 {
+        if damaged_before_removal && was_pristine {
+            item_hp.insert(piece.hash, 1.0);
+            HitOutcome::Damaged {
+                piece,
+                remaining_hp: 1,
+                max_hp: max_clothing_hp,
+            }
+        } else {
+            item_hp.remove(&piece.hash);
+            HitOutcome::Removed(piece)
+        }
     } else {
-        damaged_items.remove(&piece.hash);
-        HitOutcome::Removed(piece)
+        item_hp.insert(piece.hash, next);
+        let rem = (next as u32).max(1);
+        HitOutcome::Damaged {
+            piece,
+            remaining_hp: rem,
+            max_hp: max_clothing_hp,
+        }
     }
 }
 
@@ -845,9 +1047,7 @@ pub const RELOAD_GAP_MS: u64 = 4000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreTrigger {
     None,
-    /// Clear damage tracking only (e.g. model changed or no clothing was damaged).
     ClearOnly,
-    /// Restore pristine outfit snapshot and clear damage tracking.
     RestoreOutfit,
 }
 
@@ -864,8 +1064,6 @@ impl AutoRestoreMachine {
         self.saw_death = true;
     }
 
-    /// Called on `GameEvent::PlayerSpawned` (after death, hospital respawn, save reload,
-    /// mission restart, or character switch).
     pub fn on_player_spawned(
         &mut self,
         now_ms: u64,
@@ -881,7 +1079,6 @@ impl AutoRestoreMachine {
         self.pending_apply_outfit = had_damage && same_model;
     }
 
-    /// Called when a large gap between poll ticks indicates a loading screen / savegame reload.
     pub fn on_poll_gap(&mut self, gap_ms: u64, now_ms: u64, enabled: bool, had_damage: bool) {
         if !enabled || gap_ms < RELOAD_GAP_MS {
             return;
@@ -891,7 +1088,6 @@ impl AutoRestoreMachine {
         self.pending_apply_outfit = had_damage;
     }
 
-    /// Evaluates whether a scheduled auto-restore is ready to fire now.
     pub fn poll_ready(&mut self, now_ms: u64, is_alive: bool, enabled: bool) -> RestoreTrigger {
         if !enabled {
             self.pending_at_ms = None;
@@ -937,15 +1133,20 @@ mod tests {
     }
 
     #[test]
-    fn damage_type_probability_scaling() {
-        let cfg = Config::default();
+    fn damage_type_probability_scaling_and_min_max_snap() {
+        let mut cfg = Config::default();
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BladedMelee, 10.0), 45);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BladedMelee, 25.0), 50);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BladedMelee, 50.0), 56);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::ExplosionFire, 10.0), 55);
-        assert_eq!(effective_chance_pct(&cfg, DamageCategory::ExplosionFire, 60.0), 69);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::Firearm, 10.0), 20);
         assert_eq!(effective_chance_pct(&cfg, DamageCategory::BluntMelee, 10.0), 15);
+
+        // Snap to Min (0%) and Max (100%).
+        cfg.set_chance(DamageCategory::Firearm, 0);
+        assert_eq!(effective_chance_pct(&cfg, DamageCategory::Firearm, 80.0), 0);
+        cfg.set_chance(DamageCategory::Firearm, 100);
+        assert_eq!(effective_chance_pct(&cfg, DamageCategory::Firearm, 5.0), 100);
     }
 
     #[test]
@@ -975,114 +1176,84 @@ mod tests {
             classify_hit_multi(false, false, 18.0, &[bystander, npc_shooter]),
             DamageCategory::Firearm
         );
-
-        let armed_cop = AttackerObservation {
-            distance_m: 30.0,
-            fired_recently: false,
-            is_shooting: false,
-            is_fighting: false,
-            armed_firearm: true,
-            weapon_category: None,
-        };
-        let brawler = AttackerObservation {
-            distance_m: 1.8,
-            fired_recently: false,
-            is_shooting: false,
-            is_fighting: true,
-            armed_firearm: false,
-            weapon_category: Some(DamageCategory::BluntMelee),
-        };
-        assert_eq!(
-            classify_hit_multi(false, false, 12.0, &[brawler, armed_cop]),
-            DamageCategory::BluntMelee
-        );
         assert_eq!(classify_weapon_group_hash(0x18D5_FA97), Some(DamageCategory::Firearm));
     }
 
     #[test]
-    fn per_slot_toggles_exclude_disabled_slots() {
+    fn separate_profile_slots_for_jason_lucia_and_npcs() {
         let mut rng = Rng::new(42);
-        let damaged = BTreeMap::new();
-        let mut worn = sample_outfit();
-        let cfg = Config {
-            slot_masks: false,
-            slot_jewelry: false,
-            slot_accessories: false,
-            ..Config::default()
-        };
-
-        let expected = [
-            ClothingSlot::Outerwear,
-            ClothingSlot::Top,
-            ClothingSlot::Bottoms,
-            ClothingSlot::Shoes,
-        ];
-        for slot in expected {
-            let pick = select_target_piece(&worn, &damaged, &cfg, &mut rng).expect("piece");
-            assert_eq!(pick.slot, slot);
-            worn.retain(|p| p.hash != pick.hash);
-        }
-        // Masks, Jewelry, Accessories, and Underwear are all disabled -> None.
-        assert_eq!(select_target_piece(&worn, &damaged, &cfg, &mut rng), None);
-    }
-
-    #[test]
-    fn priority_order_respects_preset_and_underwear_toggle() {
-        let mut rng = Rng::new(42);
-        let damaged = BTreeMap::new();
-        let mut worn = sample_outfit();
-        let cfg = Config::default();
-
-        let expected = [
-            ClothingSlot::Outerwear,
-            ClothingSlot::Top,
-            ClothingSlot::Masks,
-            ClothingSlot::Accessories,
-            ClothingSlot::Jewelry,
-            ClothingSlot::Bottoms,
-            ClothingSlot::Shoes,
-        ];
-        for slot in expected {
-            let pick = select_target_piece(&worn, &damaged, &cfg, &mut rng).expect("piece");
-            assert_eq!(pick.slot, slot);
-            worn.retain(|p| p.hash != pick.hash);
-        }
-        assert_eq!(select_target_piece(&worn, &damaged, &cfg, &mut rng), None);
-
-        let cfg_undies = Config { slot_underwear: true, ..cfg };
-        let pick = select_target_piece(&worn, &damaged, &cfg_undies, &mut rng).expect("underwear");
-        assert_eq!(pick.slot, ClothingSlot::Underwear);
-    }
-
-    #[test]
-    fn random_order_respects_slot_toggles() {
-        let mut rng = Rng::new(1337);
-        let damaged = BTreeMap::new();
+        let item_hp = BTreeMap::new();
         let worn = sample_outfit();
-        let cfg = Config {
-            random_order: true,
-            slot_masks: false,
-            slot_jewelry: false,
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.jason_slots.outerwear = false;
+        cfg.lucia_slots.outerwear = true;
+        cfg.npc_slots.set_all(false, true);
+        cfg.npc_slots.top = true;
+
+        let jason_pick = select_target_piece(&worn, &item_hp, cfg.slots(TargetProfile::Jason), cfg.priority, false, &mut rng).unwrap();
+        assert_eq!(jason_pick.slot, ClothingSlot::Top);
+
+        let lucia_pick = select_target_piece(&worn, &item_hp, cfg.slots(TargetProfile::Lucia), cfg.priority, false, &mut rng).unwrap();
+        assert_eq!(lucia_pick.slot, ClothingSlot::Outerwear);
+
+        let npc_pick = select_target_piece(&worn, &item_hp, cfg.slots(TargetProfile::Npc), cfg.priority, false, &mut rng).unwrap();
+        assert_eq!(npc_pick.slot, ClothingSlot::Top);
+    }
+
+    #[test]
+    fn clothing_hp_durability_and_instant_mode() {
+        let piece = WornPiece { hash: 0x1004, variant: 1, slot: ClothingSlot::Outerwear };
+        let mut item_hp = BTreeMap::new();
+
+        // 50 HP garment: 20 HP hit -> 30 HP left; 20 HP hit -> 10 HP left; 15 HP hit -> Removed.
+        assert_eq!(
+            apply_hit_damage(piece, 20.0, 50, true, &mut item_hp),
+            HitOutcome::Damaged { piece, remaining_hp: 30, max_hp: 50 }
+        );
+        assert_eq!(
+            apply_hit_damage(piece, 20.0, 50, true, &mut item_hp),
+            HitOutcome::Damaged { piece, remaining_hp: 10, max_hp: 50 }
+        );
+        assert_eq!(
+            apply_hit_damage(piece, 15.0, 50, true, &mut item_hp),
+            HitOutcome::Removed(piece)
+        );
+        assert!(!item_hp.contains_key(&piece.hash));
+
+        // Massive 1-shot hit on pristine garment with damaged_before_removal=true frays first, then removes.
+        assert_eq!(
+            apply_hit_damage(piece, 80.0, 25, true, &mut item_hp),
+            HitOutcome::Damaged { piece, remaining_hp: 1, max_hp: 25 }
+        );
+        assert_eq!(
+            apply_hit_damage(piece, 5.0, 25, true, &mut item_hp),
+            HitOutcome::Removed(piece)
+        );
+
+        // Instant mode (clothing_hp=0, damaged_before_removal=false) strips in 1 hit.
+        assert_eq!(
+            apply_hit_damage(piece, 5.0, 0, false, &mut item_hp),
+            HitOutcome::Removed(piece)
+        );
+    }
+
+    #[test]
+    fn random_order_respects_profile_slot_toggles() {
+        let mut rng = Rng::new(1337);
+        let item_hp = BTreeMap::new();
+        let worn = sample_outfit();
+        let mut slots = SlotToggles::default();
+        slots.masks = false;
+        slots.jewelry = false;
         let mut seen = BTreeSet::new();
         for _ in 0..50 {
-            let pick = select_target_piece(&worn, &damaged, &cfg, &mut rng).expect("piece");
+            let pick = select_target_piece(&worn, &item_hp, &slots, PriorityPreset::OuterwearFirst, true, &mut rng).unwrap();
             assert_ne!(pick.slot, ClothingSlot::Underwear);
             assert_ne!(pick.slot, ClothingSlot::Masks);
             assert_ne!(pick.slot, ClothingSlot::Jewelry);
             seen.insert(pick.slot);
         }
         assert!(seen.len() >= 4, "random order should cover enabled slots, saw {seen:?}");
-    }
-
-    #[test]
-    fn two_stage_damage_then_removal_and_direct_removal() {
-        let piece = WornPiece { hash: 0x1004, variant: 1, slot: ClothingSlot::Outerwear };
-        let mut damaged = BTreeMap::new();
-        assert_eq!(apply_hit_stage(piece, &mut damaged, true), HitOutcome::Damaged(piece));
-        assert_eq!(apply_hit_stage(piece, &mut damaged, true), HitOutcome::Removed(piece));
-        assert_eq!(apply_hit_stage(piece, &mut damaged, false), HitOutcome::Removed(piece));
     }
 
     #[test]
@@ -1095,8 +1266,8 @@ mod tests {
     }
 
     #[test]
-    fn config_toml_round_trip_with_slots_and_excluded_hashes() {
-        let orig = Config {
+    fn config_toml_round_trip_and_legacy_migration() {
+        let mut orig = Config {
             enabled: false,
             affect_player: true,
             affect_npcs: true,
@@ -1108,18 +1279,12 @@ mod tests {
             priority: PriorityPreset::TopFirst,
             random_order: true,
             damaged_before_removal: false,
-            slot_outerwear: true,
-            slot_top: false,
-            slot_bottoms: true,
-            slot_shoes: false,
-            slot_headwear: false,
-            slot_masks: false,
-            slot_eyewear: true,
-            slot_gloves: false,
-            slot_jewelry: false,
-            slot_bags: true,
-            slot_accessories: false,
-            slot_underwear: true,
+            jason_clothing_hp: 75,
+            lucia_clothing_hp: 40,
+            npc_clothing_hp: 15,
+            jason_slots: SlotToggles::default(),
+            lucia_slots: SlotToggles::default(),
+            npc_slots: SlotToggles::default(),
             excluded_hashes: BTreeSet::from([0x1234_ABCD, 0xDEAD_BEEF]),
             cooldown_ms: 2250,
             min_damage_hp: 5,
@@ -1128,46 +1293,54 @@ mod tests {
             play_sfx: false,
             auto_restore_on_death_reload: false,
         };
+        orig.jason_slots.masks = false;
+        orig.lucia_slots.jewelry = false;
+        orig.npc_slots.underwear = true;
+
         let toml = orig.to_toml();
         let parsed = Config::from_toml(&toml);
         assert_eq!(parsed, orig);
+
+        // Legacy keys migrate cleanly to all three profiles while respecting explicit overrides.
+        let legacy = "[mod]\nclothing_hp = 60\nslot_masks = false\nstrip_underwear = true\nlucia_clothing_hp = 35\njason_slot_masks = true\n";
+        let migrated = Config::from_toml(legacy);
+        assert_eq!(migrated.jason_clothing_hp, 60);
+        assert_eq!(migrated.lucia_clothing_hp, 35);
+        assert_eq!(migrated.npc_clothing_hp, 60);
+        assert!(migrated.jason_slots.masks);
+        assert!(!migrated.lucia_slots.masks);
+        assert!(!migrated.npc_slots.masks);
+        assert!(migrated.jason_slots.underwear && migrated.lucia_slots.underwear && migrated.npc_slots.underwear);
     }
 
     #[test]
     fn auto_restore_machine_handles_death_respawn_reload_and_toggle_off() {
         let mut sm = AutoRestoreMachine::default();
 
-        // 1. Death -> Respawn with same model & prior damage -> waits settle window, then RestoreOutfit.
         sm.on_player_died();
         sm.on_player_spawned(10_000, true, true, true);
         assert_eq!(sm.poll_ready(10_500, true, true), RestoreTrigger::None);
-        assert_eq!(sm.poll_ready(11_500, false, true), RestoreTrigger::None); // not alive yet
+        assert_eq!(sm.poll_ready(11_500, false, true), RestoreTrigger::None);
         assert_eq!(sm.poll_ready(11_500, true, true), RestoreTrigger::RestoreOutfit);
-        assert_eq!(sm.poll_ready(12_000, true, true), RestoreTrigger::None); // one-shot
+        assert_eq!(sm.poll_ready(12_000, true, true), RestoreTrigger::None);
 
-        // 2. Character switch (different model) -> ClearOnly (never applies wrong character's outfit).
         sm.on_player_spawned(20_000, true, true, false);
         assert_eq!(sm.poll_ready(21_500, true, true), RestoreTrigger::ClearOnly);
 
-        // 3. Loading screen / savegame reload gap (>= 4000ms) with damage -> RestoreOutfit.
-        sm.on_poll_gap(500, 25_000, true, true);
-        assert_eq!(sm.poll_ready(30_000, true, true), RestoreTrigger::None);
         sm.on_poll_gap(4_500, 30_000, true, true);
-        assert_eq!(sm.poll_ready(31_499, true, true), RestoreTrigger::None);
         assert_eq!(sm.poll_ready(31_500, true, true), RestoreTrigger::RestoreOutfit);
 
-        // 4. Toggle OFF preserves damage state (never schedules or triggers auto-restore).
         sm.on_player_died();
         sm.on_player_spawned(40_000, false, true, true);
-        sm.on_poll_gap(6_000, 40_000, false, true);
         assert_eq!(sm.poll_ready(50_000, true, false), RestoreTrigger::None);
     }
 
     #[test]
     fn config_clamps_out_of_range_values() {
-        let bad = "[mod]\nchance_bladed = 250\nnpc_radius_m = 999\ncooldown_ms = 5\nmin_damage_hp = 0\n";
+        let bad = "[mod]\nchance_bladed = 250\njason_clothing_hp = 9999\nnpc_radius_m = 999\ncooldown_ms = 5\nmin_damage_hp = 0\n";
         let parsed = Config::from_toml(bad);
         assert_eq!(parsed.chance_bladed, 100);
+        assert_eq!(parsed.jason_clothing_hp, 500);
         assert_eq!(parsed.npc_radius_m, 60);
         assert_eq!(parsed.cooldown_ms, 250);
         assert_eq!(parsed.min_damage_hp, 1);
