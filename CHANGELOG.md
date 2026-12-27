@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0
+
+- Promoted `v0.2.0` to Stable! Includes:
+  - Per-damage-type chances with instant **0% (Min)** / **100% (Max)** buttons (in-game menu + Launcher UI).
+  - Separate **Clothing Durability (HP)** pools and independent **Clothing Slots** sections for **Jason**, **Lucia**, and **NPCs** (12 granular slots each, Underwear off by default).
+  - Accurate firearm/gunshot, explosion/fire, bladed melee, and blunt/fist classification.
+  - O(1) live RAGE9 `PIECES` catalog lookup for dynamically streamed NPC outfits + optimized 150 ms combat tick.
+  - Crisp procedural 22,050 Hz fabric fray & tear-off WAV SFX via dynamic `winmm.dll::PlaySoundA` (zero static imports, zero external files).
+  - **Auto-Restore on Death / Reload** (ON by default) and **Anti-Reset Anchor Protection** (ON by default; permanently excludes all 5 verified Appearance Menu / `bbc-mods` anchor hashes + custom `pieces.txt` hashes) for 100% compatibility with Appearance Menu, Modmee, Outfit Tools, VISF, and CBBE.
+  - Opt-in **NPC Anatomical Details (Beta)** toggle (OFF by default, lazy-loaded only when enabled).
+
 ## v0.2.0-beta.5
 
 - Restored `v0.2.0-beta.3`'s exact minimal 2-site startup (`PIECES` + `KINDS` only) for maximum Modmee / VISE compatibility:
