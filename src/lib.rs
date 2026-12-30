@@ -15,20 +15,27 @@ mod catalog;
 mod config;
 mod sfx;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+#[cfg(not(test))]
+use viper::appearance::APPLY_TIMEOUT_MS;
 use viper::appearance::{Item, Outfit};
 use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+#[cfg(not(test))]
+use viper::ScriptHandle;
 use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKind, Vec3};
 
+#[cfg(not(test))]
+use crate::catalog::USUAL_VARIANT;
 use crate::catalog::{
-    is_known_anchor_hash, ped_adult_gender, resident_anchor_for, ClothingIndex,
+    allow_items_batched, is_known_anchor_hash, ped_adult_gender_of, plan_npc_anatomy,
+    resident_anchor_for, BodyCoverage, ClothingIndex,
 };
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
@@ -38,7 +45,7 @@ use crate::config::{
     AutoRestoreMachine, ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome,
     PriorityPreset, RestoreTrigger, Rng, TargetProfile, WornPiece,
 };
-use crate::sfx::RipCue;
+use crate::sfx::{AudioArbiter, PendingRipAudio, RipCue};
 
 /// Verified GTA VI protagonist models (Jason & Lucia).
 const MODEL_JASON: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -48,6 +55,9 @@ const POLL_MS: u64 = 150;
 const RECENT_SHOT_WINDOW_MS: u64 = 2000;
 const MAX_SCAN_DIST_M: f32 = 120.0;
 const MAX_TRACKED_NPCS: usize = 24;
+/// Delay after `PED_APPLY_OUTFIT_REQUEST` before releasing the script `Outfit` handle
+/// (matches Appearance Menu & Outfit Tools so RAGE9 finishes consuming the request cleanly).
+const OUTFIT_FREE_MS: u64 = 2000;
 
 const PAGE_MAIN: u32 = 1;
 const PAGE_CHANCES: u32 = 2;
@@ -128,6 +138,14 @@ struct State {
     last_tick_ms: Option<u64>,
     /// Total NPC clothing pieces stripped (for lightweight diagnostic logging).
     npc_strips_total: u32,
+    /// Total adult NPCs that received native anatomical details (diagnostic counter).
+    npc_anatomy_total: u32,
+    /// Deduplication cache of `(hash, variant)` items already whitelisted via `ALLOW`.
+    allowed_items: BTreeSet<(u32, u32)>,
+    /// Piece hashes already logged as refused (prevents `viper.log` spam).
+    logged_refusals: BTreeSet<u32>,
+    /// Cross-tick audio arbiter (prevents distant NPC fray from cutting off a tear-off).
+    audio_arbiter: AudioArbiter,
     auto_restore: AutoRestoreMachine,
     rng: Rng,
     restoring: bool,
@@ -147,6 +165,10 @@ impl State {
             last_player_key: None,
             last_tick_ms: None,
             npc_strips_total: 0,
+            npc_anatomy_total: 0,
+            allowed_items: BTreeSet::new(),
+            logged_refusals: BTreeSet::new(),
+            audio_arbiter: AudioArbiter::default(),
             auto_restore: AutoRestoreMachine::default(),
             rng: Rng::new(0xC0BA_7C10_7419_DA3A),
             restoring: false,
@@ -330,10 +352,21 @@ impl State {
                 }
 
                 st.update_shot_tracker(&scanned, now);
+                let mut pending_audio: Option<PendingRipAudio> = None;
 
                 if st.cfg.affect_player && is_alive {
                     let profile = Self::player_profile(&player_ped);
-                    st.process_ped(g, &player_ped, player_key, player_pos, profile, now, &scanned);
+                    st.process_ped(
+                        g,
+                        &player_ped,
+                        player_key,
+                        player_pos,
+                        0.0,
+                        profile,
+                        now,
+                        &scanned,
+                        &mut pending_audio,
+                    );
                 }
 
                 if st.cfg.affect_npcs {
@@ -347,7 +380,25 @@ impl State {
                     npc_indices.sort_by(|a, b| a.0.total_cmp(&b.0));
                     for (_, idx) in npc_indices.into_iter().take(MAX_TRACKED_NPCS) {
                         let s = scanned[idx];
-                        st.process_ped(g, &s.ped, s.key, s.pos, TargetProfile::Npc, now, &scanned);
+                        st.process_ped(
+                            g,
+                            &s.ped,
+                            s.key,
+                            s.pos,
+                            s.dist_to_player,
+                            TargetProfile::Npc,
+                            now,
+                            &scanned,
+                            &mut pending_audio,
+                        );
+                    }
+                }
+
+                if st.cfg.play_sfx {
+                    if let Some(audio) = pending_audio {
+                        if st.audio_arbiter.accept(now, audio) {
+                            sfx::play_rip_at_distance(audio.cue, audio.dist_m);
+                        }
                     }
                 }
 
@@ -426,9 +477,11 @@ impl State {
         ped: &Ped<'_>,
         key: PedKey,
         pos: Vec3,
+        dist_to_player: f32,
         profile: TargetProfile,
         now: u64,
         scanned: &[ScannedPed<'_>],
+        pending_audio: &mut Option<PendingRipAudio>,
     ) {
         let is_player = profile != TargetProfile::Npc;
         let Ok((cur_hp, _max_hp)) = ped.entity().health() else {
@@ -540,45 +593,106 @@ impl State {
                 remaining_hp,
                 max_hp,
             } => {
-                if is_player {
-                    if self.cfg.play_sfx {
-                        sfx::play_rip(RipCue::Fray);
-                    }
-                    if self.cfg.notify_damage {
-                        let msg = if max_hp > 0 {
-                            format!(
-                                "Clothing damaged: {} frayed by {} ({remaining_hp}/{max_hp} HP)!",
-                                piece.slot.short_label(),
-                                category.label()
-                            )
-                        } else {
-                            format!(
-                                "Clothing damaged: {} frayed by {}!",
-                                piece.slot.short_label(),
-                                category.label()
-                            )
-                        };
-                        let _ = g.notify(&msg);
-                    }
+                if self.cfg.play_sfx {
+                    PendingRipAudio::merge(
+                        pending_audio,
+                        PendingRipAudio {
+                            cue: RipCue::Fray,
+                            dist_m: dist_to_player,
+                            is_player,
+                        },
+                    );
+                }
+                if is_player && self.cfg.notify_damage {
+                    let msg = if max_hp > 0 {
+                        format!(
+                            "Clothing damaged: {} frayed by {} ({remaining_hp}/{max_hp} HP)!",
+                            piece.slot.short_label(),
+                            category.label()
+                        )
+                    } else {
+                        format!(
+                            "Clothing damaged: {} frayed by {}!",
+                            piece.slot.short_label(),
+                            category.label()
+                        )
+                    };
+                    let _ = g.notify(&msg);
                 }
             }
             HitOutcome::Removed(piece) => {
-                let mut extra_item: Option<Item> = None;
+                let mut unhide_hashes: Vec<u32> = Vec::new();
+                let mut add_items: Vec<(Item, Item)> = Vec::new();
+                let mut applying_npc_anatomy = false;
+
                 if is_player {
                     if needs_anti_reset_anchor(
                         self.cfg.anti_reset_anchor,
                         remaining_wearables,
                         already_has_anchor,
                     ) {
-                        extra_item = resident_anchor_for(profile);
+                        if let Some(anchor) = resident_anchor_for(profile) {
+                            add_items.push((anchor, anchor));
+                        }
                     }
                 } else if self.cfg.npc_anatomical_details {
-                    extra_item = self.pick_npc_anatomical_detail(ped, piece.slot, &items);
+                    let removed_cov = self.catalog.coverage_of(piece.hash);
+                    if removed_cov.chest || removed_cov.lower {
+                        let remaining_items: Vec<Item> = items
+                            .iter()
+                            .copied()
+                            .filter(|it| it.hash != piece.hash)
+                            .collect();
+                        let mut remaining_cov = BodyCoverage::default();
+                        for it in &remaining_items {
+                            remaining_cov = remaining_cov.union(self.catalog.coverage_of(it.hash));
+                        }
+                        if (removed_cov.chest && !remaining_cov.chest)
+                            || (removed_cov.lower && !remaining_cov.lower)
+                        {
+                            if let Some(is_female) = ped
+                                .entity()
+                                .model()
+                                .ok()
+                                .and_then(|m| ped_adult_gender_of(ped.entity().address(), m))
+                            {
+                                self.catalog.ensure_anatomical_loaded();
+                                let plan = plan_npc_anatomy(
+                                    is_female,
+                                    removed_cov,
+                                    remaining_cov,
+                                    &remaining_items,
+                                    &self.catalog.anatomical,
+                                    &mut self.rng,
+                                );
+                                if !plan.is_empty() {
+                                    unhide_hashes = plan.unhide_hashes;
+                                    add_items = plan.add_items;
+                                    applying_npc_anatomy = true;
+                                }
+                            }
+                        }
+                    }
                 }
 
-                let stripped_ok = if let Some(add_it) = extra_item {
-                    apply_strip_with_item(g, ped, &items, piece.hash, add_it)
-                        .unwrap_or_else(|| ped.take_off(piece.hash).is_ok())
+                let mut anatomy_applied = false;
+                let stripped_ok = if !unhide_hashes.is_empty() || !add_items.is_empty() {
+                    match apply_strip_with_items(
+                        g,
+                        ped,
+                        &items,
+                        piece.hash,
+                        &unhide_hashes,
+                        &add_items,
+                        &mut self.allowed_items,
+                        &mut self.logged_refusals,
+                    ) {
+                        Some(true) => {
+                            anatomy_applied = applying_npc_anatomy;
+                            true
+                        }
+                        _ => ped.take_off(piece.hash).is_ok(),
+                    }
                 } else {
                     ped.take_off(piece.hash).is_ok()
                 };
@@ -587,10 +701,17 @@ impl State {
                     if let Some(t) = self.tracked.get_mut(&key) {
                         t.stripped_count = t.stripped_count.saturating_add(1);
                     }
+                    if self.cfg.play_sfx {
+                        PendingRipAudio::merge(
+                            pending_audio,
+                            PendingRipAudio {
+                                cue: RipCue::TearOff,
+                                dist_m: dist_to_player,
+                                is_player,
+                            },
+                        );
+                    }
                     if is_player {
-                        if self.cfg.play_sfx {
-                            sfx::play_rip(RipCue::TearOff);
-                        }
                         if self.cfg.notify_removal {
                             let _ = g.notify(&format!(
                                 "Clothing torn off: {} destroyed by {}!",
@@ -600,68 +721,25 @@ impl State {
                         }
                     } else {
                         self.npc_strips_total = self.npc_strips_total.saturating_add(1);
-                        if self.npc_strips_total == 1 || self.npc_strips_total % 10 == 0 {
+                        if anatomy_applied {
+                            self.npc_anatomy_total = self.npc_anatomy_total.saturating_add(1);
+                        }
+                        if self.npc_strips_total == 1
+                            || self.npc_strips_total % 10 == 0
+                            || (anatomy_applied && self.npc_anatomy_total == 1)
+                        {
                             viper::log!(
-                                "combat-clothing-damage: stripped NPC {} ({:#010x}) via {} (total NPC strips: {})",
+                                "combat-clothing-damage: stripped NPC {} ({:#010x}) via {} (strips: {}, anatomy: {})",
                                 piece.slot.short_label(),
                                 piece.hash,
                                 category.label(),
-                                self.npc_strips_total
+                                self.npc_strips_total,
+                                self.npc_anatomy_total,
                             );
                         }
                     }
                 }
             }
-        }
-    }
-
-    fn pick_npc_anatomical_detail(
-        &mut self,
-        ped: &Ped<'_>,
-        stripped_slot: ClothingSlot,
-        current_items: &[Item],
-    ) -> Option<Item> {
-        let model = ped.entity().model().ok()?;
-        let is_female = ped_adult_gender(model)?;
-        self.catalog.ensure_anatomical_loaded();
-        match stripped_slot {
-            ClothingSlot::Top => {
-                if current_items
-                    .iter()
-                    .any(|it| self.catalog.anatomical.nipple_hashes.contains(&it.hash))
-                {
-                    return None;
-                }
-                let pool = if is_female {
-                    &self.catalog.anatomical.female_nipples
-                } else {
-                    &self.catalog.anatomical.male_nipples
-                };
-                if pool.is_empty() {
-                    return None;
-                }
-                let idx = self.rng.next_usize(pool.len());
-                pool.get(idx).copied()
-            }
-            ClothingSlot::Bottoms | ClothingSlot::Underwear => {
-                if current_items
-                    .iter()
-                    .any(|it| self.catalog.anatomical.genital_hashes.contains(&it.hash))
-                {
-                    return None;
-                }
-                let pool = if is_female {
-                    &self.catalog.anatomical.female_genitals
-                } else {
-                    &self.catalog.anatomical.male_genitals
-                };
-                if pool.is_empty() {
-                    return None;
-                }
-                let idx = self.rng.next_usize(pool.len());
-                pool.get(idx).copied()
-            }
-            _ => None,
         }
     }
 
@@ -781,6 +859,17 @@ impl State {
             }
             return Ok(());
         };
+
+        {
+            let mut st = state.borrow_mut();
+            let unseen: Vec<Item> = items
+                .iter()
+                .copied()
+                .filter(|it| st.allowed_items.insert((it.hash, it.variant)))
+                .collect();
+            drop(st);
+            let _ = allow_items_batched(&unseen);
+        }
 
         let outfit = Outfit::new(g)?;
         let mut added = 0usize;
@@ -1297,43 +1386,189 @@ fn load_config(m: &mut Mod) -> Config {
     cfg.clamp()
 }
 
-/// Applies `(current_items - remove_hash) + add_item` via `Outfit::apply` so a protagonist
-/// never hits 0 wearables (preventing RAGE9's default-outfit reset) or an adult NPC receives
-/// a gender-matched native body detail piece atomically with the strip.
-fn apply_strip_with_item(
+#[cfg(not(test))]
+fn outfit_request_id(o: Outfit) -> [u64; 2] {
+    let mut a = viper_rt::command::Args::new();
+    a.u32(o.handle());
+    // SAFETY: (u32 outfit) -> 12-byte request id in two slots.
+    let r = unsafe { viper_rt::command::call(&viper_rt::layout::game::OUTFIT_REQUEST_ID, &a, 2) };
+    [r.0[0], r.0[1] & 0xFFFF_FFFF]
+}
+
+#[cfg(not(test))]
+fn outfit_request_is_loaded(id: [u64; 2]) -> bool {
+    let mut a = viper_rt::command::Args::new();
+    a.u64(id[0]).u64(id[1]);
+    // SAFETY: (12-byte request id in two slots) -> bool.
+    unsafe { viper_rt::command::call(&viper_rt::layout::game::OUTFIT_REQUEST_IS_LOADED, &a, 1) }
+        .bool()
+}
+
+#[cfg(not(test))]
+fn apply_outfit_request_id(id: [u64; 2], ped: ScriptHandle) -> bool {
+    let mut a = viper_rt::command::Args::new();
+    a.handle(ped).u64(id[0]).u64(id[1]).bool(false);
+    // SAFETY: (Handle ped, 12-byte request id in two slots, bool) -> bool.
+    unsafe { viper_rt::command::call(&viper_rt::layout::game::PED_APPLY_OUTFIT_REQUEST, &a, 1) }
+        .bool()
+}
+
+/// Applies `(current_items - remove_hash)` with any `unhide_hashes` switched to `USUAL_VARIANT`
+/// and each `(preferred, fallback)` item attached atomically via RAGE9's direct outfit-request
+/// path (same pattern as Appearance Menu `fast.rs` & Outfit Tools `shared.rs`):
+/// - Batch-whitelists story/nude-tagged items via `ALLOW` under `OUTFIT_LOCK` before `outfit.add`
+///   so adult anatomical pieces and NPC items are never silently refused.
+/// - Falls back immediately to the guaranteed-resident base item if a preferred candidate is
+///   refused by `OUTFIT_ADD_ITEM`.
+/// - Uses ONE script `Outfit` handle (instead of `Outfit::apply`'s 2-slot copy + `wears_exactly`
+///   loop which times out on NPCs), applying synchronously when resident or as soon as loaded,
+///   then releasing cleanly after `OUTFIT_FREE_MS`.
+#[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
+fn apply_strip_with_items(
     g: &Game<'_>,
     ped: &Ped<'_>,
     current_items: &[Item],
     remove_hash: u32,
-    add_item: Item,
+    unhide_hashes: &[u32],
+    add_items: &[(Item, Item)],
+    allowed_cache: &mut BTreeSet<(u32, u32)>,
+    logged_refusals: &mut BTreeSet<u32>,
 ) -> Option<bool> {
-    let outfit = Outfit::new(g).ok()?;
-    let mut added = 0usize;
+    let ped_handle = ped.entity().handle().ok()?;
+
+    // Collect all items we intend to add so we whitelist any story/nude-gated ones in ONE lock.
+    let mut to_allow: Vec<Item> = Vec::with_capacity(current_items.len() + add_items.len() * 2);
     for &it in current_items {
         if it.hash == remove_hash {
             continue;
         }
-        if outfit.add(g, it).is_ok() {
-            added += 1;
+        let eff = if unhide_hashes.contains(&it.hash) {
+            Item {
+                hash: it.hash,
+                variant: USUAL_VARIANT,
+            }
+        } else {
+            it
+        };
+        if allowed_cache.insert((eff.hash, eff.variant)) {
+            to_allow.push(eff);
         }
     }
-    if !current_items.iter().any(|it| it.hash == add_item.hash) && outfit.add(g, add_item).is_ok() {
-        added += 1;
+    for &(pref, fb) in add_items {
+        if allowed_cache.insert((pref.hash, pref.variant)) {
+            to_allow.push(pref);
+        }
+        if pref != fb && allowed_cache.insert((fb.hash, fb.variant)) {
+            to_allow.push(fb);
+        }
     }
+    if !to_allow.is_empty() {
+        let _ = allow_items_batched(&to_allow);
+    }
+
+    let outfit = Outfit::new(g).ok()?;
+    let mut added = 0usize;
+    let mut present_hashes: BTreeSet<u32> = BTreeSet::new();
+
+    for &it in current_items {
+        if it.hash == remove_hash {
+            continue;
+        }
+        let eff = if unhide_hashes.contains(&it.hash) {
+            Item {
+                hash: it.hash,
+                variant: USUAL_VARIANT,
+            }
+        } else {
+            it
+        };
+        if outfit.add(g, eff).is_ok() {
+            added += 1;
+            present_hashes.insert(eff.hash);
+        }
+    }
+
+    for &(pref, fb) in add_items {
+        if present_hashes.contains(&pref.hash) || present_hashes.contains(&fb.hash) {
+            continue;
+        }
+        if outfit.add(g, pref).is_ok() {
+            added += 1;
+            present_hashes.insert(pref.hash);
+        } else if pref != fb && outfit.add(g, fb).is_ok() {
+            added += 1;
+            present_hashes.insert(fb.hash);
+        } else if logged_refusals.insert(pref.hash) {
+            viper::log!(
+                "combat-clothing-damage: refused piece {:08X}:{:08X} (fallback {:08X}:{:08X})",
+                pref.hash,
+                pref.variant,
+                fb.hash,
+                fb.variant,
+            );
+        }
+    }
+
     if added == 0 {
         outfit.release(g);
         return None;
     }
-    match outfit.apply(g, ped, move |g, _res| {
+
+    // SAFETY: inside VIper's hook with an `Outfit` handle we own.
+    if !unsafe { viper_rt::engine::outfit_request(outfit.handle()) } {
         outfit.release(g);
-        Ok(())
-    }) {
-        Ok(()) => Some(true),
-        Err(_) => {
-            outfit.release(g);
-            None
-        }
+        return None;
     }
+
+    let req_id = outfit_request_id(outfit);
+    if outfit_request_is_loaded(req_id) {
+        let applied = g.ped_from_handle(ped_handle).is_some()
+            && apply_outfit_request_id(req_id, ped_handle);
+        if applied {
+            g.after(OUTFIT_FREE_MS, move |g| {
+                outfit.release(g);
+                Ok(())
+            });
+            return Some(true);
+        }
+        outfit.release(g);
+        return None;
+    }
+
+    g.when(
+        APPLY_TIMEOUT_MS,
+        move |_| outfit_request_is_loaded(req_id),
+        move |g, loaded| {
+            if loaded && g.ped_from_handle(ped_handle).is_some() {
+                if apply_outfit_request_id(req_id, ped_handle) {
+                    g.after(OUTFIT_FREE_MS, move |g| {
+                        outfit.release(g);
+                        Ok(())
+                    });
+                    return Ok(());
+                }
+            }
+            outfit.release(g);
+            Ok(())
+        },
+    );
+    Some(true)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn apply_strip_with_items(
+    _g: &Game<'_>,
+    _ped: &Ped<'_>,
+    _current_items: &[Item],
+    _remove_hash: u32,
+    _unhide_hashes: &[u32],
+    _add_items: &[(Item, Item)],
+    _allowed_cache: &mut BTreeSet<(u32, u32)>,
+    _logged_refusals: &mut BTreeSet<u32>,
+) -> Option<bool> {
+    None
 }
 
 fn register(m: &mut Mod) {
@@ -1375,6 +1610,9 @@ fn register(m: &mut Mod) {
         if let Ok(mut s) = st_unload.try_borrow_mut() {
             s.tracked.clear();
             s.shot_tracker.clear();
+            s.allowed_items.clear();
+            s.logged_refusals.clear();
+            s.audio_arbiter.reset();
             s.auto_restore.reset();
         }
         Ok(())

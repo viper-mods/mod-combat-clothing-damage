@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.1-beta.1
+
+- Fixed **NPC Anatomical Details (Beta)** not applying on stripped adult NPCs:
+  - Replaced the broken `NAMES`-table string lookup (where GTA VI body pieces are unnamed) with direct RAGE9 kind-hash discovery (`bodynipples`/`bodynipples2`, `bodygenitals2`, `bodygenitals`) + `PARENT`-inherited variant resolution, always seeded with verified guaranteed-resident 1.0.2.1 adult base pieces (`0xC4A50FF5` female nipples, `0x5BA5864B` female vulva, `0x7D49E472` male penis — never picking unwearable engine-rejected `mr1` shapes).
+  - Added lazy RAGE9 content-tag whitelisting (`HAS_STYLE` / `NEEDS` / `ALLOW` under `OUTFIT_LOCK`, identical to Appearance Menu & Outfit Tools; zero hooks, zero startup overhead) before `OUTFIT_ADD_ITEM` with automatic base-item fallback and direct single-slot `OUTFIT_REQUEST` + `PED_APPLY_OUTFIT_REQUEST` application (avoids `Outfit::apply`'s 2-slot copy and `wears_exactly` timeout on NPCs).
+  - Replaced naive slot matching with exact per-kind body-coverage tracking (properly handling bras, jackets-only, dresses/jumpsuits/bodysuits/swimsuits exposing both chest & lower body atomically, and unhiding already-worn `0x6E40CCF6` blank-placeholder anatomy variants), plus expanded NPC clothing kind coverage (`dresses`, `jumpsuits`, `overalls`, `rompers`, `bodysuits`, `sweaters`, `glasses`, `belts`, `scarves`, `earbuds`, `bags`).
+  - Made adult gender detection hook-proof by reading `CEntity::ARCHETYPE` (`CPed + 0x20`) directly with `GET_ARCHETYPE_FROM_HASH` fallback.
+- Fixed **Tear / Rip SFX** not playing on NPC clothing damage and removal:
+  - Wired both `Fray` (damaged) and `TearOff` (removed) procedural cloth-rip WAV cues for nearby NPCs (up to `npc_radius_m`) with RAGE-style 4-tier distance attenuation (100% <= 6 m, 68% <= 16 m, 42% <= 32 m, 24% <= 60 m) and a priority audio arbiter so multi-NPC explosions/fights play the closest highest-priority rip without cutting off an in-progress tear-off.
+
 ## v0.2.0
 
 - Promoted `v0.2.0` to Stable! Includes:

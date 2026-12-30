@@ -18,10 +18,133 @@ pub enum RipCue {
     TearOff,
 }
 
+/// Distance attenuation tier (modeled on GTA V / RAGE9 entity sound rolloff) so nearby
+/// NPC clothing damage & tears sound punchy up close and naturally quieter across the street.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceTier {
+    /// Player or point-blank NPC (`<= 6 m`): 100% gain.
+    Full = 0,
+    /// Close NPC (`6..=16 m`): 68% gain.
+    Near = 1,
+    /// Mid-range NPC (`16..=32 m`): 42% gain.
+    Mid = 2,
+    /// Far NPC (`32..=60 m`): 24% gain.
+    Far = 3,
+}
+
+impl DistanceTier {
+    pub const COUNT: usize = 4;
+
+    pub fn from_distance(dist_m: f32) -> Option<Self> {
+        if dist_m.is_nan() || dist_m > 60.0 {
+            return None;
+        }
+        let d = dist_m.max(0.0);
+        if d <= 6.0 {
+            Some(Self::Full)
+        } else if d <= 16.0 {
+            Some(Self::Near)
+        } else if d <= 32.0 {
+            Some(Self::Mid)
+        } else {
+            Some(Self::Far)
+        }
+    }
+
+    pub const fn gain_scale(self) -> f32 {
+        match self {
+            Self::Full => 1.0,
+            Self::Near => 0.68,
+            Self::Mid => 0.42,
+            Self::Far => 0.24,
+        }
+    }
+}
+
+/// Highest-priority audio event collected during a single combat tick (prevents
+/// `PlaySoundA`'s single voice from cutting off a player's tear-off or close hit with
+/// a distant NPC fray in multi-ped fights/explosions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PendingRipAudio {
+    pub cue: RipCue,
+    pub dist_m: f32,
+    pub is_player: bool,
+}
+
+impl PendingRipAudio {
+    fn rank(self) -> (u8, u8) {
+        let cue_rank = match self.cue {
+            RipCue::Fray => 0,
+            RipCue::TearOff => 1,
+        };
+        let owner_rank = u8::from(self.is_player);
+        (cue_rank, owner_rank)
+    }
+
+    /// Merges a candidate rip sound into `slot`, retaining the highest-priority sound
+    /// (`TearOff` > `Fray`, then player > NPC, then closest distance).
+    pub fn merge(slot: &mut Option<Self>, candidate: Self) {
+        match slot {
+            None => *slot = Some(candidate),
+            Some(cur) => {
+                let c_rank = candidate.rank();
+                let cur_rank = cur.rank();
+                if c_rank > cur_rank || (c_rank == cur_rank && candidate.dist_m < cur.dist_m) {
+                    *cur = candidate;
+                }
+            }
+        }
+    }
+}
+
+/// Cross-tick single-voice audio arbiter so a distant `Fray` never cuts off an in-progress
+/// `TearOff` while a new `TearOff` can immediately play.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioArbiter {
+    last_played_ms: Option<u64>,
+    last_cue: Option<RipCue>,
+}
+
+impl AudioArbiter {
+    const TEAR_HOLD_MS: u64 = 260;
+    const FRAY_HOLD_MS: u64 = 120;
+
+    /// Returns `true` and records playback if `pending` should play at `now_ms`.
+    pub fn accept(&mut self, now_ms: u64, pending: PendingRipAudio) -> bool {
+        if DistanceTier::from_distance(pending.dist_m).is_none() {
+            return false;
+        }
+        if let (Some(prev_ms), Some(prev_cue)) = (self.last_played_ms, self.last_cue) {
+            let elapsed = now_ms.saturating_sub(prev_ms);
+            match (prev_cue, pending.cue) {
+                // Never let a lower-priority Fray cut off a TearOff currently playing.
+                (RipCue::TearOff, RipCue::Fray) if elapsed < Self::TEAR_HOLD_MS => return false,
+                // Avoid rapid Fray stutter on consecutive ticks.
+                (RipCue::Fray, RipCue::Fray) if elapsed < Self::FRAY_HOLD_MS => return false,
+                _ => {}
+            }
+        }
+        self.last_played_ms = Some(now_ms);
+        self.last_cue = Some(pending.cue);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Generates a complete in-memory RIFF/WAVE 22,050 Hz 16-bit mono PCM buffer
-/// simulating crisp fabric tearing (band-shaped white noise + thread-snap
-/// impulse modulation + realistic rip envelope).
+/// simulating crisp fabric tearing at full volume.
+#[cfg(test)]
 pub fn synthesize_rip_wav(cue: RipCue) -> Vec<u8> {
+    synthesize_rip_wav_scaled(cue, DistanceTier::Full)
+}
+
+/// Generates a complete in-memory RIFF/WAVE 22,050 Hz 16-bit mono PCM buffer
+/// simulating crisp fabric tearing scaled to `tier` (band-shaped white noise +
+/// thread-snap impulse modulation + realistic rip envelope).
+pub fn synthesize_rip_wav_scaled(cue: RipCue, tier: DistanceTier) -> Vec<u8> {
     let duration_ms: u32 = match cue {
         RipCue::Fray => 180,
         RipCue::TearOff => 320,
@@ -126,7 +249,7 @@ pub fn synthesize_rip_wav(cue: RipCue) -> Vec<u8> {
         let gain = match cue {
             RipCue::Fray => 0.72,
             RipCue::TearOff => 0.92,
-        };
+        } * tier.gain_scale();
         let sample_f = (shaped * snap_boost * env * gain).clamp(-0.98, 0.98);
         let sample_i16 = (sample_f * 32_767.0) as i16;
         wav.extend_from_slice(&sample_i16.to_le_bytes());
@@ -136,9 +259,9 @@ pub fn synthesize_rip_wav(cue: RipCue) -> Vec<u8> {
 }
 
 /// Plays the procedural fabric rip/tear sound asynchronously via `winmm.dll::PlaySoundA`
-/// (`SND_MEMORY | SND_ASYNC | SND_NODEFAULT`) with zero static PE imports.
+/// (`SND_MEMORY | SND_ASYNC | SND_NODEFAULT`) with distance attenuation and zero static PE imports.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub fn play_rip(cue: RipCue) -> bool {
+pub fn play_rip_at_distance(cue: RipCue, dist_m: f32) -> bool {
     use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     const SND_ASYNC: u32 = 0x0001;
@@ -150,8 +273,21 @@ pub fn play_rip(cue: RipCue) -> bool {
 
     static FN_STATE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=init, 2=ready, 3=unavail
     static FN_PTR: AtomicUsize = AtomicUsize::new(0);
-    static FRAY_WAV: AtomicUsize = AtomicUsize::new(0);
-    static TEAR_WAV: AtomicUsize = AtomicUsize::new(0);
+    // 2 cues x 4 distance tiers = 8 lazily synthesized static WAV buffers.
+    static WAV_CACHE: [AtomicUsize; 2 * DistanceTier::COUNT] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+
+    let Some(tier) = DistanceTier::from_distance(dist_m) else {
+        return false;
+    };
 
     fn resolve_play_sound() -> Option<PlaySoundAFn> {
         loop {
@@ -205,13 +341,14 @@ pub fn play_rip(cue: RipCue) -> bool {
         }
     }
 
-    fn cached_wav_ptr(slot: &AtomicUsize, cue: RipCue) -> *const u8 {
+    fn cached_wav_ptr(slot: &AtomicUsize, cue: RipCue, tier: DistanceTier) -> *const u8 {
         let p = slot.load(Ordering::Acquire);
         if p != 0 {
             return p as *const u8;
         }
         // Leak once for the lifetime of the DLL so `SND_ASYNC` playback never reads freed memory.
-        let leaked: &'static [u8] = alloc::boxed::Box::leak(synthesize_rip_wav(cue).into_boxed_slice());
+        let leaked: &'static [u8] =
+            alloc::boxed::Box::leak(synthesize_rip_wav_scaled(cue, tier).into_boxed_slice());
         let ptr = leaked.as_ptr() as usize;
         match slot.compare_exchange(0, ptr, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => leaked.as_ptr(),
@@ -222,16 +359,18 @@ pub fn play_rip(cue: RipCue) -> bool {
     let Some(play_sound) = resolve_play_sound() else {
         return false;
     };
-    let wav_ptr = match cue {
-        RipCue::Fray => cached_wav_ptr(&FRAY_WAV, RipCue::Fray),
-        RipCue::TearOff => cached_wav_ptr(&TEAR_WAV, RipCue::TearOff),
+    let cue_idx = match cue {
+        RipCue::Fray => 0,
+        RipCue::TearOff => 1,
     };
+    let slot = &WAV_CACHE[cue_idx * DistanceTier::COUNT + (tier as usize)];
+    let wav_ptr = cached_wav_ptr(slot, cue, tier);
     // SAFETY: `wav_ptr` points to a valid `'static` RIFF/WAVE PCM buffer in memory.
     unsafe { play_sound(wav_ptr, 0, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) != 0 }
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
-pub fn play_rip(_cue: RipCue) -> bool {
+pub fn play_rip_at_distance(_cue: RipCue, _dist_m: f32) -> bool {
     false
 }
 
@@ -263,5 +402,68 @@ mod tests {
             }
             assert!(peak > 4_000, "expected audible peak for {cue:?}, got {peak}");
         }
+    }
+
+    #[test]
+    fn distance_attenuation_tiers_scale_monotonically() {
+        assert_eq!(DistanceTier::from_distance(0.0), Some(DistanceTier::Full));
+        assert_eq!(DistanceTier::from_distance(5.0), Some(DistanceTier::Full));
+        assert_eq!(DistanceTier::from_distance(12.0), Some(DistanceTier::Near));
+        assert_eq!(DistanceTier::from_distance(25.0), Some(DistanceTier::Mid));
+        assert_eq!(DistanceTier::from_distance(50.0), Some(DistanceTier::Far));
+        assert_eq!(DistanceTier::from_distance(65.0), None);
+
+        let peak_of = |tier| {
+            let wav = synthesize_rip_wav_scaled(RipCue::TearOff, tier);
+            wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).abs() as i32)
+                .max()
+                .unwrap_or(0)
+        };
+        let full = peak_of(DistanceTier::Full);
+        let near = peak_of(DistanceTier::Near);
+        let mid = peak_of(DistanceTier::Mid);
+        let far = peak_of(DistanceTier::Far);
+        assert!(full > near && near > mid && mid > far && far > 1_000);
+    }
+
+    #[test]
+    fn audio_arbiter_prioritizes_tearoff_and_closer_npcs_without_cutoff() {
+        let mut pending = None;
+        PendingRipAudio::merge(
+            &mut pending,
+            PendingRipAudio { cue: RipCue::Fray, dist_m: 14.0, is_player: false },
+        );
+        PendingRipAudio::merge(
+            &mut pending,
+            PendingRipAudio { cue: RipCue::Fray, dist_m: 5.0, is_player: false },
+        );
+        assert_eq!(pending.unwrap().dist_m, 5.0);
+
+        // TearOff from an NPC beats a Fray from the player.
+        PendingRipAudio::merge(
+            &mut pending,
+            PendingRipAudio { cue: RipCue::TearOff, dist_m: 10.0, is_player: false },
+        );
+        assert_eq!(pending.unwrap().cue, RipCue::TearOff);
+
+        let mut arbiter = AudioArbiter::default();
+        assert!(arbiter.accept(1000, pending.unwrap()));
+        // Lower-priority Fray within 260 ms must NOT cut off the in-progress TearOff.
+        assert!(!arbiter.accept(
+            1150,
+            PendingRipAudio { cue: RipCue::Fray, dist_m: 3.0, is_player: false },
+        ));
+        // After hold expires, Fray plays cleanly.
+        assert!(arbiter.accept(
+            1300,
+            PendingRipAudio { cue: RipCue::Fray, dist_m: 8.0, is_player: false },
+        ));
+        // Immediate TearOff CAN preempt an earlier Fray.
+        assert!(arbiter.accept(
+            1350,
+            PendingRipAudio { cue: RipCue::TearOff, dist_m: 8.0, is_player: false },
+        ));
     }
 }
