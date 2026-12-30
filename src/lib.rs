@@ -34,8 +34,8 @@ use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKin
 #[cfg(not(test))]
 use crate::catalog::USUAL_VARIANT;
 use crate::catalog::{
-    allow_items_batched, is_known_anchor_hash, ped_adult_gender_of, plan_npc_anatomy,
-    resident_anchor_for, BodyCoverage, ClothingIndex,
+    allow_items_batched, ensure_set_group_published, is_known_anchor_hash, ped_adult_gender_of,
+    plan_npc_anatomy, resident_anchor_for, BodyCoverage, ClothingIndex,
 };
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
@@ -142,6 +142,8 @@ struct State {
     npc_anatomy_total: u32,
     /// Deduplication cache of `(hash, variant)` items already whitelisted via `ALLOW`.
     allowed_items: BTreeSet<(u32, u32)>,
+    /// Outfit set groups already requested asynchronously via `OutfitRecord_Request`.
+    requested_set_groups: BTreeSet<u32>,
     /// Piece hashes already logged as refused (prevents `viper.log` spam).
     logged_refusals: BTreeSet<u32>,
     /// Cross-tick audio arbiter (prevents distant NPC fray from cutting off a tear-off).
@@ -167,6 +169,7 @@ impl State {
             npc_strips_total: 0,
             npc_anatomy_total: 0,
             allowed_items: BTreeSet::new(),
+            requested_set_groups: BTreeSet::new(),
             logged_refusals: BTreeSet::new(),
             audio_arbiter: AudioArbiter::default(),
             auto_restore: AutoRestoreMachine::default(),
@@ -657,6 +660,7 @@ impl State {
                                 .and_then(|m| ped_adult_gender_of(ped.entity().address(), m))
                             {
                                 self.catalog.ensure_anatomical_loaded();
+                                let requested_groups = &mut self.requested_set_groups;
                                 let plan = plan_npc_anatomy(
                                     is_female,
                                     removed_cov,
@@ -664,6 +668,7 @@ impl State {
                                     &remaining_items,
                                     &self.catalog.anatomical,
                                     &mut self.rng,
+                                    |group| ensure_set_group_published(group, requested_groups),
                                 );
                                 if !plan.is_empty() {
                                     unhide_hashes = plan.unhide_hashes;
@@ -1611,6 +1616,7 @@ fn register(m: &mut Mod) {
             s.tracked.clear();
             s.shot_tracker.clear();
             s.allowed_items.clear();
+            s.requested_set_groups.clear();
             s.logged_refusals.clear();
             s.audio_arbiter.reset();
             s.auto_restore.reset();

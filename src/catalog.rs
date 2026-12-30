@@ -42,16 +42,275 @@ const KNOWN_FEMALE_NIPPLE_HASHES: [u32; 6] = [
     0x1E03_60B1, // Fair
 ];
 
-/// Known native adult genital hashes (always recognized as existing genitals).
-const KNOWN_GENITAL_HASHES: [u32; 7] = [
-    0x5BA5_864B, // Lucia / fr1 vulva
+/// Known native adult genital hashes (always recognized as existing genitals, including all
+/// `BY_LOWER` fr1/mr1 skin-tone sets + base Lucia/Jason pieces).
+const KNOWN_GENITAL_HASHES: [u32; 14] = [
+    0x5BA5_864B, // Lucia / fr1 base vulva
     0x1EE1_EFB2, // Mandy / light vulva
     0x0D0F_4C0D, // Vicki vulva
-    0xCDA1_A082, // Deep brown vulva
-    0x2B55_A578, // Olive vulva
-    0xF4E0_C036, // Fair vulva
-    0x7D49_E472, // Jason / mr1 penis
+    0x2DD2_4E78, // Light fr1 vulva A
+    0x3072_4411, // Light fr1 vulva B
+    0xD292_A2E0, // Olive fr1 vulva A
+    0xE915_F978, // Olive fr1 vulva B
+    0xCDA1_A082, // Deep brown fr1 vulva A
+    0xC845_2B46, // Deep brown fr1 vulva B
+    0xF4E0_C036, // Fair fr1 vulva
+    0x7D49_E472, // Jason / mr1 base penis
+    0xF0B4_20A0, // mr1 penis tone A
+    0x1D30_F999, // mr1 penis tone B
+    0x557E_EA34, // mr1 penis tone C
 ];
+
+/// Skin-tone-matched native adult anatomy pieces corresponding to a worn `bodylowers` hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkinToneAnatomy {
+    pub is_female: bool,
+    pub genitals: u32,
+    pub nipples: Option<u32>,
+}
+
+/// Returns the outfit set group hash that publishes `piece_hash` into RAGE9's live catalog
+/// (required before `OUTFIT_ADD_ITEM` will accept non-base ambient anatomy pieces).
+pub const fn set_group_for_piece(piece_hash: u32) -> Option<u32> {
+    match piece_hash {
+        0x0D0F_4C0D => Some(0x0FA8_550E),
+        0x1D30_F999 | 0x557E_EA34 => Some(0x69C2_7D50),
+        0x1E03_60B1 | 0x42D6_759A | 0xF4E0_C036 => Some(0x90E5_D421),
+        0x2DD2_4E78 | 0xCDA1_A082 | 0xD292_A2E0 => Some(0x972A_6409),
+        0x3072_4411 | 0xC845_2B46 | 0xE915_F978 => Some(0x6142_8A5A),
+        0x768F_20FB => Some(0x7789_38C0),
+        0xC132_81A0 => Some(0x9C3D_B918),
+        0xC4F3_ABEA => Some(0x13EE_48C8),
+        0xF0B4_20A0 => Some(0x3333_5AD2),
+        _ => None,
+    }
+}
+
+/// Maps a worn `bodylowers` piece hash (136 verified `fr1`/`mr1` body-lower hashes) to its
+/// exact skin-tone-matched adult anatomy set (8 `fr1` female tones + 3 `mr1` male tones).
+pub const fn skin_tone_for_body_lower(body_lower_hash: u32) -> Option<SkinToneAnatomy> {
+    match body_lower_hash {
+        // --- FR1 female tone sets (8 groups) ---
+        0x2D33_8191
+        | 0xA113_7023
+        | 0x0855_75A3
+        | 0xCD13_A1A6
+        | 0x6E4A_125F
+        | 0x6C6B_7602
+        | 0xE6CF_1BA8
+        | 0x2C75_5322
+        | 0x6017_0E12
+        | 0xC5D3_9B36
+        | 0x5FE6_0723 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0x2DD2_4E78,
+            nipples: Some(0x768F_20FB),
+        }),
+        0x26ED_03A6 | 0xF31D_3444 | 0xD8D2_4ECA | 0xFF8E_3BFA => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0x3072_4411,
+            nipples: Some(0x768F_20FB),
+        }),
+        0x322B_75C7 | 0x4B89_1809 | 0x117E_020C | 0x9173_3798 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0x0D0F_4C0D,
+            nipples: Some(0xC4F3_ABEA),
+        }),
+        0x06BE_D6F8
+        | 0x09A9_D095
+        | 0x88EB_74E6
+        | 0x9AF1_8562
+        | 0x31A2_CFA7
+        | 0x899E_A17F
+        | 0x0182_B7AA
+        | 0x45D0_60FD
+        | 0xFE39_B611 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0xD292_A2E0,
+            nipples: Some(0xC132_81A0),
+        }),
+        0x5B38_22D1 | 0xE85B_5EFB | 0xE1B5_98C9 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0xE915_F978,
+            nipples: Some(0xC132_81A0),
+        }),
+        0x19C2_5032
+        | 0x19CC_4248
+        | 0x3634_ACA6
+        | 0xB50C_EF8A
+        | 0xB225_55BA
+        | 0x0F82_E799
+        | 0x54B2_3226
+        | 0xC517_BF66
+        | 0xA620_11E6
+        | 0x8FAC_31B1
+        | 0x0250_6232
+        | 0xAA9B_62E4
+        | 0x073A_8C85 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0xCDA1_A082,
+            nipples: Some(0x42D6_759A),
+        }),
+        0x6A1D_45A7 | 0x05F4_4112 | 0x0EE9_6377 | 0x5AD9_0258 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0xC845_2B46,
+            nipples: Some(0x42D6_759A),
+        }),
+        0xAB91_7C53
+        | 0xD1F6_9B2D
+        | 0xABEA_F1C0
+        | 0x634A_1FAF
+        | 0xEFCB_58C4
+        | 0x31AC_978D
+        | 0x3F88_50ED
+        | 0x7205_6928
+        | 0xD128_7440
+        | 0x4B8B_68F3
+        | 0x5F6A_7308
+        | 0x6012_4542
+        | 0x3A8A_6095 => Some(SkinToneAnatomy {
+            is_female: true,
+            genitals: 0xF4E0_C036,
+            nipples: Some(0x1E03_60B1),
+        }),
+
+        // --- MR1 male tone sets (3 groups) ---
+        0x952F_57C7
+        | 0x115C_9349
+        | 0x2199_DBD1
+        | 0x53A7_5C53
+        | 0x6326_FDCB
+        | 0xCAD0_79D6
+        | 0x4F23_E598
+        | 0xC916_1533
+        | 0x1FEC_0AF4
+        | 0x0002_8212
+        | 0xB825_39B7
+        | 0xB812_545A
+        | 0xB471_EBF7
+        | 0xEBA0_1E6E
+        | 0x1528_47E3
+        | 0xC1AD_5152
+        | 0x6A6C_6808
+        | 0xB959_73CF
+        | 0x7E44_5D8C
+        | 0x56E7_FF6F
+        | 0x11B6_B925
+        | 0x0FC7_487D
+        | 0xB3F7_4CF7
+        | 0xFC5E_3FDA
+        | 0xD865_F7F2 => Some(SkinToneAnatomy {
+            is_female: false,
+            genitals: 0xF0B4_20A0,
+            nipples: None,
+        }),
+        0x0EAF_AD52
+        | 0xD2D3_1D4A
+        | 0x5666_82C8
+        | 0xC148_FEF2
+        | 0x49BE_C1E7
+        | 0x692A_A56E
+        | 0x844A_CB15
+        | 0x32B4_FA79
+        | 0x2EF5_9E4F
+        | 0x849B_790D
+        | 0x3737_C189
+        | 0x9695_6FAA
+        | 0x0576_1FFC
+        | 0x74B2_EBCC
+        | 0x7D87_D261
+        | 0x983E_F93C
+        | 0x2C4E_AA09
+        | 0xFCD4_35C5
+        | 0xA081_6E1C
+        | 0x7014_5642
+        | 0x1E03_5C9A
+        | 0x895E_5845
+        | 0x777B_FB28
+        | 0x733F_FE41
+        | 0x6170_5AA2
+        | 0x0BCD_B82F
+        | 0x200D_85A5
+        | 0xE92D_39F4 => Some(SkinToneAnatomy {
+            is_female: false,
+            genitals: 0x1D30_F999,
+            nipples: None,
+        }),
+        0xB54C_5B99
+        | 0x316C_C30D
+        | 0x1B56_A917
+        | 0x8AB7_C48B
+        | 0x7011_7F90
+        | 0x3AD5_98A9
+        | 0xDFD9_CE6F
+        | 0xE256_A63C
+        | 0x3C5B_19A3
+        | 0x66E3_AE8A
+        | 0xEA15_E940
+        | 0x5547_97BD
+        | 0xD62A_E4A6
+        | 0x6834_C5BA
+        | 0x2B6D_A9B3
+        | 0xCF7D_5C3D
+        | 0x3289_B83D
+        | 0x6A18_F72F
+        | 0x0D0F_FBAE
+        | 0xC9EF_A29B
+        | 0x48EF_0DCD
+        | 0x8BBC_73E1 => Some(SkinToneAnatomy {
+            is_female: false,
+            genitals: 0x557E_EA34,
+            nipples: None,
+        }),
+
+        _ => None,
+    }
+}
+
+/// Comparison result between a live game function prologue and expected 1.0.2.1 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrologueMatch {
+    /// Identical byte for byte.
+    Exact,
+    /// Starts with another mod/runner's detour jump (`E9 rel32` or `FF 25 abs64`) + optional
+    /// `0xCC`/`0x90` padding, with every remaining byte in the verified window matching 1.0.2.1
+    /// (e.g. LMB 0.9.1 / third-party mods hooking `sysCritSec_Lock` at `0x0000_4B40`).
+    Hooked,
+    /// Genuine mismatch at the given byte offset.
+    Mismatch(usize),
+}
+
+/// Verifies a live function's prologue against expected 1.0.2.1 bytes, tolerating standard
+/// `E9 rel32` (5 B) or `FF 25` (14 B) inline detours followed by `0xCC`/`0x90` padding as long
+/// as at least 4 trailing bytes in the window match identically.
+pub fn check_prologue(live: &[u8], want: &[u8]) -> PrologueMatch {
+    if live.len() != want.len() || live.is_empty() {
+        return PrologueMatch::Mismatch(0);
+    }
+    if live == want {
+        return PrologueMatch::Exact;
+    }
+    let jump_len = if live[0] == 0xE9 {
+        5
+    } else if live.len() >= 14 && live[0] == 0xFF && live[1] == 0x25 {
+        14
+    } else {
+        0
+    };
+    if jump_len > 0 && jump_len < live.len() {
+        let mut k = jump_len;
+        let max_pad = live.len().min(24);
+        while k < max_pad && matches!(live[k], 0xCC | 0x90) {
+            k += 1;
+        }
+        // Require at least 4 intact trailing bytes to be certain we're on the right build.
+        if live.len().saturating_sub(k) >= 4 && live[k..] == want[k..] {
+            return PrologueMatch::Hooked;
+        }
+    }
+    let first = (0..live.len()).find(|&i| live[i] != want[i]).unwrap_or(0);
+    PrologueMatch::Mismatch(first)
+}
 
 /// Verified Appearance Menu v2.1.0 / `bbc-mods` resident anchor accessory hashes.
 /// Permanently excluded from combat clothing damage so we NEVER strip another mod's
@@ -200,6 +459,13 @@ const KIND_BRAS: u32 = 0xA997_270C;
 const KIND_LINGERIE: u32 = 0xB26E_035D;
 const KIND_UNDIES: u32 = 0x768B_C00A;
 
+// Coverage-only armor / swimwear / tights kinds (never stripped by armor-safety rules,
+// or recognized for accurate chest/lower coverage so armored/tights NPCs aren't treated as bare).
+const KIND_ARMOR_TORSO: u32 = 0xF8BB_65BE;
+const KIND_ARMOR_LEG: u32 = 0x8E88_BCDE;
+const KIND_BIKINI: u32 = 0x4629_D693;
+const KIND_TIGHTS: u32 = 0x4217_F5C3;
+
 /// Permanently excluded anchor/technical/identity kind hashes (never damaged or stripped).
 pub const fn is_permanently_excluded_kind(kind_hash: u32) -> bool {
     matches!(
@@ -331,6 +597,10 @@ pub struct BodyCoverage {
 }
 
 impl BodyCoverage {
+    pub const fn any(self) -> bool {
+        self.chest || self.lower
+    }
+
     pub const fn union(self, other: Self) -> Self {
         Self {
             chest: self.chest || other.chest,
@@ -339,7 +609,8 @@ impl BodyCoverage {
     }
 }
 
-/// Returns which body regions `kind_hash` covers.
+/// Returns which body regions `kind_hash` covers (including non-strippable torso/leg armor,
+/// bikinis, and tights so clothed/armored regions never prematurely trigger bare anatomy).
 pub const fn body_coverage_for_kind(kind_hash: u32) -> BodyCoverage {
     let chest = matches!(
         kind_hash,
@@ -371,6 +642,8 @@ pub const fn body_coverage_for_kind(kind_hash: u32) -> BodyCoverage {
             | KIND_TOWEL
             | KIND_BRAS
             | KIND_LINGERIE
+            | KIND_ARMOR_TORSO
+            | KIND_BIKINI
     );
     let lower = matches!(
         kind_hash,
@@ -391,6 +664,9 @@ pub const fn body_coverage_for_kind(kind_hash: u32) -> BodyCoverage {
             | KIND_TOWEL
             | KIND_UNDIES
             | KIND_LINGERIE
+            | KIND_ARMOR_LEG
+            | KIND_BIKINI
+            | KIND_TIGHTS
     );
     BodyCoverage { chest, lower }
 }
@@ -487,21 +763,51 @@ impl AnatomyPlan {
 /// stripped from an adult NPC, leaving `remaining_items` (with aggregate `remaining_cov`).
 ///
 /// - Only acts on regions that just became bare (`removed_cov && !remaining_cov`).
+/// - Inspects `remaining_items` for a worn `bodylowers` hash in `skin_tone_for_body_lower`
+///   to select exact skin-tone-matched nipples & genitals across all 8 `fr1` + 3 `mr1` sets.
+/// - Queries `ensure_group_ready(group)` for any piece requiring an outfit set group; when a
+///   set group is already published, uses the exact skin-matched piece (still paired with the
+///   guaranteed-resident base fallback in case `outfit.add` refuses e.g. `0x0D0F_4C0D`); when
+///   a group is still streaming asynchronously, fires its background request via the callback
+///   and immediately falls back to the guaranteed-resident piece so there is zero stall.
 /// - Handles single-region strips (shirt, bra, pants, undies, jacket-only) AND multi-region
 ///   full-body strips (dress, bodysuit, jumpsuit, swimsuit, lingerie) in one atomic plan.
 /// - Unhides already-worn anatomical pieces carrying `0` or `DETAIL_HIDE_STYLE` (`0x6E40_CCF6`).
-/// - Always pairs any catalog candidate with the verified guaranteed-resident base fallback.
-pub fn plan_npc_anatomy(
+pub fn plan_npc_anatomy<F>(
     is_female: bool,
     removed_cov: BodyCoverage,
     remaining_cov: BodyCoverage,
     remaining_items: &[Item],
     pool: &AnatomicalPool,
     rng: &mut Rng,
-) -> AnatomyPlan {
+    mut ensure_group_ready: F,
+) -> AnatomyPlan
+where
+    F: FnMut(u32) -> bool,
+{
     let mut plan = AnatomyPlan::default();
     let chest_exposed = removed_cov.chest && !remaining_cov.chest;
     let lower_exposed = removed_cov.lower && !remaining_cov.lower;
+    if !chest_exposed && !lower_exposed {
+        return plan;
+    }
+
+    let matched_tone = remaining_items
+        .iter()
+        .find_map(|it| skin_tone_for_body_lower(it.hash).filter(|t| t.is_female == is_female));
+
+    // Helper: pick skin-tone-matched piece when its set group is published (triggering lazy
+    // background publish if not yet published), else fall back cleanly.
+    let mut resolve_matched = |hash: u32| -> Option<Item> {
+        let ready = match set_group_for_piece(hash) {
+            Some(group) => ensure_group_ready(group),
+            None => true,
+        };
+        ready.then_some(Item {
+            hash,
+            variant: USUAL_VARIANT,
+        })
+    };
 
     // Female chest exposure -> female nipples (`bodynipples` / `bodynipples2`).
     // Male `bodyuppers` meshes already include native nipples.
@@ -515,11 +821,16 @@ pub fn plan_npc_anatomy(
             }
             Some(_) => {}
             None => {
-                let preferred = if pool.female_nipples.is_empty() {
-                    BASE_FEMALE_NIPPLES
-                } else {
-                    pool.female_nipples[rng.next_usize(pool.female_nipples.len())]
-                };
+                let preferred = matched_tone
+                    .and_then(|t| t.nipples)
+                    .and_then(&mut resolve_matched)
+                    .unwrap_or_else(|| {
+                        if pool.female_nipples.is_empty() {
+                            BASE_FEMALE_NIPPLES
+                        } else {
+                            pool.female_nipples[rng.next_usize(pool.female_nipples.len())]
+                        }
+                    });
                 plan.add_items.push((preferred, BASE_FEMALE_NIPPLES));
             }
         }
@@ -536,21 +847,26 @@ pub fn plan_npc_anatomy(
             }
             Some(_) => {}
             None => {
-                if is_female {
-                    let preferred = if pool.female_genitals.is_empty() {
-                        BASE_FEMALE_GENITALS
-                    } else {
-                        pool.female_genitals[rng.next_usize(pool.female_genitals.len())]
-                    };
-                    plan.add_items.push((preferred, BASE_FEMALE_GENITALS));
+                let fallback = if is_female {
+                    BASE_FEMALE_GENITALS
                 } else {
-                    let preferred = if pool.male_genitals.is_empty() {
-                        BASE_MALE_GENITALS
-                    } else {
-                        pool.male_genitals[rng.next_usize(pool.male_genitals.len())]
-                    };
-                    plan.add_items.push((preferred, BASE_MALE_GENITALS));
-                }
+                    BASE_MALE_GENITALS
+                };
+                let preferred = matched_tone
+                    .and_then(|t| resolve_matched(t.genitals))
+                    .unwrap_or_else(|| {
+                        let list = if is_female {
+                            &pool.female_genitals
+                        } else {
+                            &pool.male_genitals
+                        };
+                        if list.is_empty() {
+                            fallback
+                        } else {
+                            list[rng.next_usize(list.len())]
+                        }
+                    });
+                plan.add_items.push((preferred, fallback));
             }
         }
     }
@@ -558,13 +874,22 @@ pub fn plan_npc_anatomy(
     plan
 }
 
-/// Cached mapping of clothing item hash -> `Option<(ClothingSlot, kind_hash)>`,
+/// Cached classification of a piece hash: optional strippable [`ClothingSlot`] plus its
+/// RAGE9 `kind_hash` (preserved even for non-strippable coverage items like `armortorso` /
+/// `armorleg` so coverage checks always see them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PieceEntry {
+    slot: Option<ClothingSlot>,
+    kind: u32,
+}
+
+/// Cached mapping of clothing item hash -> `Option<PieceEntry>`,
 /// plus permanently excluded anchor/custom piece hashes, cached `KINDS` table
 /// for O(1) on-demand resolution of dynamically streamed NPC clothing items,
 /// and the native adult anatomical detail pool.
 #[derive(Default)]
 pub struct ClothingIndex {
-    slots: BTreeMap<u32, Option<(ClothingSlot, u32)>>,
+    slots: BTreeMap<u32, Option<PieceEntry>>,
     kinds: BTreeMap<u32, bool>,
     protected_hashes: BTreeSet<u32>,
     pub anatomical: AnatomicalPool,
@@ -585,26 +910,26 @@ impl ClothingIndex {
         {
             return None;
         }
-        self.lookup_entry(item_hash).map(|(slot, _)| slot)
+        self.lookup_entry(item_hash).and_then(|e| e.slot)
     }
 
     /// Returns which body regions (`chest`, `lower`) `item_hash` covers, even if the item
-    /// is disabled/excluded from stripping (so e.g. remaining underwear still registers as
-    /// covering the chest or lower body).
+    /// is disabled/excluded from stripping or non-strippable armor (`armortorso`, `armorleg`,
+    /// `underwear`, `bikini`, `tights`).
     pub fn coverage_of(&mut self, item_hash: u32) -> BodyCoverage {
         match self.lookup_entry(item_hash) {
-            Some((_, kind)) => body_coverage_for_kind(kind),
+            Some(e) => body_coverage_for_kind(e.kind),
             None => BodyCoverage::default(),
         }
     }
 
-    fn lookup_entry(&mut self, item_hash: u32) -> Option<(ClothingSlot, u32)> {
+    fn lookup_entry(&mut self, item_hash: u32) -> Option<PieceEntry> {
         if let Some(&cached) = self.slots.get(&item_hash) {
             return cached;
         }
         #[cfg(not(test))]
         if self.loaded {
-            let resolved = game_tables::lookup_live_piece_slot(&self.kinds, item_hash);
+            let resolved = game_tables::lookup_live_piece_entry(&self.kinds, item_hash);
             if resolved.is_some() || self.slots.len() < 32_768 {
                 self.slots.insert(item_hash, resolved);
             }
@@ -623,14 +948,16 @@ impl ClothingIndex {
         }
         if let Some((kinds, map)) = game_tables::read_game_clothing_slots() {
             let protected = read_appearance_menu_protected_hashes();
+            let removable = map.values().filter(|e| e.slot.is_some()).count();
             viper::log!(
-                "combat-clothing-damage: indexed {} removable items ({} kinds, {} protected hashes)",
+                "combat-clothing-damage: indexed {} removable items ({} total coverage items, {} kinds, {} protected hashes)",
+                removable,
                 map.len(),
                 kinds.len(),
                 protected.len(),
             );
             self.kinds = kinds;
-            self.slots = map.into_iter().map(|(h, sk)| (h, Some(sk))).collect();
+            self.slots = map.into_iter().map(|(h, e)| (h, Some(e))).collect();
             self.protected_hashes = protected;
             self.loaded = true;
             return true;
@@ -686,8 +1013,9 @@ pub fn ped_adult_gender_of(_entity_addr: usize, _model: viper::Model) -> Option<
     None
 }
 
-/// Batch-whitelists any story/nude-tagged items via RAGE9's official `HAS_STYLE` -> `NEEDS` ->
-/// `ALLOW` under `OUTFIT_LOCK` (exact same 5-site check as Appearance Menu & Outfit Tools).
+/// Batch-whitelists any story/nude-tagged items via RAGE9's official `NEEDS` -> `ALLOW`
+/// under `OUTFIT_LOCK` (with hook-tolerant 32-byte prologue checks so LMB 0.9.1 and mods
+/// hooking `sysCritSec_Lock` at `0x0000_4B40` work seamlessly).
 /// Zero inline hooks, zero code patching, called lazily only when building an outfit.
 #[cfg(not(test))]
 pub fn allow_items_batched(items: &[Item]) -> usize {
@@ -697,6 +1025,20 @@ pub fn allow_items_batched(items: &[Item]) -> usize {
 #[cfg(test)]
 pub fn allow_items_batched(_items: &[Item]) -> usize {
     0
+}
+
+/// Checks whether outfit set group `group` is published in RAGE9's live catalog.
+/// If not published yet and not yet requested in `requested_groups`, fires a one-shot
+/// non-blocking `OutfitRecord_Request` so the group streams in asynchronously in the
+/// background without stalling the current hit.
+#[cfg(not(test))]
+pub fn ensure_set_group_published(group: u32, requested_groups: &mut BTreeSet<u32>) -> bool {
+    game_tables::ensure_set_group_published(group, requested_groups)
+}
+
+#[cfg(test)]
+pub fn ensure_set_group_published(_group: u32, _requested_groups: &mut BTreeSet<u32>) -> bool {
+    false
 }
 
 #[cfg(not(test))]
@@ -714,8 +1056,9 @@ fn read_appearance_menu_protected_hashes() -> BTreeSet<u32> {
 
 #[cfg(not(test))]
 mod game_tables {
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, BTreeSet};
     use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use viper::appearance::Item;
     use viper_rt::engine::rd;
     use viper_rt::layout::game as cmd;
@@ -723,9 +1066,9 @@ mod game_tables {
     use viper_rt::sys;
 
     use super::{
-        slot_for_kind, AnatomicalPool, ClothingSlot, BASE_MALE_GENITALS, DETAIL_HIDE_STYLE,
-        KIND_BODY_GENITALS, KIND_BODY_GENITALS_2, KIND_BODY_NIPPLES, KIND_BODY_NIPPLES_2,
-        USUAL_VARIANT,
+        body_coverage_for_kind, check_prologue, slot_for_kind, AnatomicalPool, PieceEntry,
+        PrologueMatch, BASE_MALE_GENITALS, DETAIL_HIDE_STYLE, KIND_BODY_GENITALS,
+        KIND_BODY_GENITALS_2, KIND_BODY_NIPPLES, KIND_BODY_NIPPLES_2, USUAL_VARIANT,
     };
 
     const PIECES: u32 = 0x0AB5_66C0;
@@ -741,13 +1084,11 @@ mod game_tables {
     const EMPTY: u8 = 0x80;
 
     /// Verified `Archetype* (u64 model, u32* id, u8 0)` fallback function site.
-    const ARCHETYPE: (u32, [u8; 16]) = (
-        0x000B_F810,
-        [
-            0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xc9, 0x74, 0x4b, 0x44, 0x8b, 0x15, 0xb4, 0x64,
-            0x61, 0x07,
-        ],
-    );
+    const ARCHETYPE_RVA: u32 = 0x000B_F810;
+    const ARCHETYPE_BYTES: [u8; 16] = [
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xc9, 0x74, 0x4b, 0x44, 0x8b, 0x15, 0xb4, 0x64, 0x61,
+        0x07,
+    ];
     const MODEL_RIG: usize = 0x128;
     const MODEL_FLAGS: usize = 0x296;
     const ADULT_RIGS: [u32; 4] = [0xB0EC_E884, 0x3AB4_ABB3, 0xDF83_B9AF, 0xB8BD_4666];
@@ -759,44 +1100,80 @@ mod game_tables {
         (0x011D_6061, [0x0f, 0xb7, 0x15, 0x98, 0x07, 0x98, 0x09]),
     ];
 
-    /// Story/nude-tag whitelist sites (same verified 5 sites as Appearance Menu `fast.rs` and
-    /// Outfit Tools `shared.rs`; checked lazily only when whitelisting items).
-    const HAS_STYLE: (u32, [u8; 16]) = (
-        0x03E4_7940,
-        [
-            0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc6, 0x89, 0xcb, 0xe8, 0x60, 0xe6,
-            0x21, 0xfc,
-        ],
-    );
-    const NEEDS: (u32, [u8; 16]) = (
-        0x03E4_9960,
-        [
-            0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x89, 0xd6, 0x89, 0xca, 0x44, 0x89, 0xc3,
-            0x44, 0x89,
-        ],
-    );
+    /// Optional lock-free pre-filter (`bool (u32 table, u32 piece, u32 style)`).
+    const HAS_STYLE_RVA: u32 = 0x03E4_7940;
+    const HAS_STYLE_BYTES: [u8; 16] = [
+        0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x89, 0xc6, 0x89, 0xcb, 0xe8, 0x60, 0xe6, 0x21,
+        0xfc,
+    ];
+
+    /// Verified 32-byte prologues for RAGE9 charlock whitelisting (hook-tolerant for LMB 0.9.1
+    /// and third-party mods hooking `sysCritSec_Lock` at `0x0000_4B40`).
+    const NEEDS_RVA: u32 = 0x03E4_9960;
+    const NEEDS_BYTES: [u8; 32] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x89, 0xCA, 0x44, 0x89, 0xC3, 0x44,
+        0x89, 0xC1, 0xE8, 0x3A, 0xC6, 0x21, 0xFC, 0x48, 0x85, 0xC0, 0x0F, 0x84, 0xB5, 0x00, 0x00,
+        0x00, 0x48,
+    ];
     const NEEDED_ID: usize = 8;
-    const ALLOW: (u32, [u8; 16]) = (
-        0x0277_6A40,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x05,
-            0x8e, 0x2a,
-        ],
-    );
-    const ENTER: (u32, [u8; 16]) = (
-        0x0000_4B40,
-        [
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69,
-            0x1c, 0x48,
-        ],
-    );
-    const LEAVE: (u32, [u8; 16]) = (
-        0x04D9_DAB0,
-        [
-            0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0x00, 0x00, 0x00, 0x00,
-            0xff, 0xff,
-        ],
-    );
+    const ALLOW_RVA: u32 = 0x0277_6A40;
+    const ALLOW_BYTES: [u8; 32] = [
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x8E,
+        0x2A, 0x13, 0x05, 0x8B, 0x15, 0x84, 0x2A, 0x13, 0x05, 0x48, 0x85, 0xD2, 0x74, 0x1A, 0x4C,
+        0x8D, 0x04,
+    ];
+    const ENTER_RVA: u32 = 0x0000_4B40;
+    const ENTER_BYTES: [u8; 32] = [
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C,
+        0x48, 0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE,
+        0x48, 0x8B,
+    ];
+    const LEAVE_RVA: u32 = 0x04D9_DAB0;
+    const LEAVE_BYTES: [u8; 32] = [
+        0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF,
+        0xFF, 0xFF, 0xFF, 0x44, 0x8D, 0x48, 0xFF, 0x48, 0x89, 0xC2, 0x4D, 0x09, 0xC1, 0xF0, 0x4C,
+        0x0F, 0xB1,
+    ];
+
+    /// Verified 1.0.2.1 outfit set-group publisher sites (called lazily only when a `BY_LOWER`
+    /// skin-tone piece's set group isn't published yet).
+    const RECORD_REQUEST_RVA: u32 = 0x007A_0E80;
+    const RECORD_REQUEST_BYTES: [u8; 32] = [
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x78, 0x4C, 0x89, 0xC8, 0x4C, 0x8B, 0x8C, 0x24, 0xB8, 0x00,
+        0x00, 0x00, 0x48, 0x89, 0xCF, 0x48, 0x8B, 0x8C, 0x24, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x89,
+        0xD6, 0x48,
+    ];
+    const GROUP_IS_PUBLISHED_RVA: u32 = 0x03E4_C5C0;
+    const GROUP_IS_PUBLISHED_BYTES: [u8; 32] = [
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xCE, 0x48, 0x8D, 0x0D, 0x2A, 0x80, 0xA8, 0x05, 0xE8,
+        0x6D, 0x85, 0x1B, 0xFC, 0x8B, 0x15, 0x77, 0xA7, 0xD0, 0x06, 0x85, 0xD2, 0x0F, 0x84, 0x9C,
+        0x00, 0x00,
+    ];
+    const DEFCAT_FIND_RVA: u32 = 0x006D_2A80;
+    const DEFCAT_FIND_BYTES: [u8; 22] = [
+        0x0F, 0xB6, 0xC1, 0x48, 0x8D, 0x0C, 0x40, 0xC1, 0xE1, 0x04, 0x48, 0x03, 0x0D, 0x9F, 0x3C,
+        0x48, 0x0A, 0xE9, 0x2A, 0x05, 0x75, 0x03,
+    ];
+    const SET_LIST_MAP_PTR: u32 = 0x078A_9640;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Default)]
+    struct LookId {
+        hash: u32,
+        sub: u32,
+        kind: u8,
+        flags: u8,
+        levels: u8,
+        unk: u8,
+    }
+    #[repr(C, align(16))]
+    struct Pos([f32; 4]);
+    static ZERO_POS: Pos = Pos([0.0; 4]);
+    static NO_FUNCTOR: [u64; 4] = [0; 4];
+
+    static LOGGED_HOOKED_PROLOGUE: AtomicBool = AtomicBool::new(false);
+    static LOGGED_ALLOW_MISMATCH: AtomicBool = AtomicBool::new(false);
+    static LOGGED_SETGROUP_MISMATCH: AtomicBool = AtomicBool::new(false);
 
     #[derive(Default)]
     struct Mem {
@@ -830,6 +1207,17 @@ mod game_tables {
             // SAFETY: range verified committed and readable by `ok`.
             self.ok(at, core::mem::size_of::<T>()).then(|| unsafe { rd(at) })
         }
+
+        fn read_bytes(&mut self, at: usize, out: &mut [u8]) -> bool {
+            if !self.ok(at, out.len()) {
+                return false;
+            }
+            for (i, slot) in out.iter_mut().enumerate() {
+                // SAFETY: entire range verified readable above.
+                *slot = unsafe { rd::<u8>(at + i) };
+            }
+            true
+        }
     }
 
     fn sites_match(m: &mut Mem) -> bool {
@@ -838,8 +1226,28 @@ mod game_tables {
             .all(|&(rva, want)| m.get::<[u8; 7]>(game_addr(rva)) == Some(want))
     }
 
-    fn code_is(m: &mut Mem, site: (u32, [u8; 16])) -> bool {
-        m.get::<[u8; 16]>(game_addr(site.0)) == Some(site.1)
+    fn prologue_ok(m: &mut Mem, name: &'static str, rva: u32, want: &[u8]) -> bool {
+        let mut live = [0u8; 32];
+        let n = want.len().min(32);
+        if !m.read_bytes(game_addr(rva), &mut live[..n]) {
+            return false;
+        }
+        match check_prologue(&live[..n], &want[..n]) {
+            PrologueMatch::Exact => true,
+            PrologueMatch::Hooked => {
+                if !LOGGED_HOOKED_PROLOGUE.swap(true, Ordering::Relaxed) {
+                    viper::log!(
+                        "combat-clothing-damage: {} (game+{:#x}) hooked by another mod/runner ({:02x} {:02x}); calling through cleanly",
+                        name,
+                        rva,
+                        live[0],
+                        live[1],
+                    );
+                }
+                true
+            }
+            PrologueMatch::Mismatch(_) => false,
+        }
     }
 
     fn adult_gender_from_arch(m: &mut Mem, arch: usize) -> Option<bool> {
@@ -868,14 +1276,14 @@ mod game_tables {
                 }
             }
         }
-        // Fallback: `GET_ARCHETYPE_FROM_HASH`.
-        if !code_is(&mut m, ARCHETYPE) {
+        // Fallback: `GET_ARCHETYPE_FROM_HASH` (hook-tolerant).
+        if !prologue_ok(&mut m, "ARCHETYPE", ARCHETYPE_RVA, &ARCHETYPE_BYTES) {
             return None;
         }
         let mut id = 0u32;
         // SAFETY: function prologue verified; read-only hash lookup.
         let f: extern "C" fn(u64, *mut u32, u8) -> usize =
-            unsafe { core::mem::transmute(game_addr(ARCHETYPE.0)) };
+            unsafe { core::mem::transmute(game_addr(ARCHETYPE_RVA)) };
         let arch = f(model_hash, &mut id, 0);
         adult_gender_from_arch(&mut m, arch)
     }
@@ -885,30 +1293,42 @@ mod game_tables {
             return 0;
         }
         let mut m = Mem::default();
-        if ![HAS_STYLE, NEEDS, ALLOW, ENTER, LEAVE]
-            .iter()
-            .all(|&site| code_is(&mut m, site))
-        {
+        let core_ok = prologue_ok(&mut m, "NEEDS", NEEDS_RVA, &NEEDS_BYTES)
+            && prologue_ok(&mut m, "ALLOW", ALLOW_RVA, &ALLOW_BYTES)
+            && prologue_ok(&mut m, "ENTER", ENTER_RVA, &ENTER_BYTES)
+            && prologue_ok(&mut m, "LEAVE", LEAVE_RVA, &LEAVE_BYTES);
+        if !core_ok {
+            if !LOGGED_ALLOW_MISMATCH.swap(true, Ordering::Relaxed) {
+                viper::log!(
+                    "combat-clothing-damage: charlock whitelist sites differ on this build; skipping allow()"
+                );
+            }
             return 0;
         }
-        // SAFETY: first bytes of all five functions were verified above.
-        // Filter with lock-free `has_style` first, then acquire `OUTFIT_LOCK` at most once.
+        let use_has_style = prologue_ok(&mut m, "HAS_STYLE", HAS_STYLE_RVA, &HAS_STYLE_BYTES);
+
+        // SAFETY: prologues of all invoked functions were verified above (exact or standard detour).
+        // When `HAS_STYLE` is available, filter lock-free first; then acquire `OUTFIT_LOCK` once.
         unsafe {
-            let has_style: extern "C" fn(u32, u32, u32) -> bool =
-                core::mem::transmute(game_addr(HAS_STYLE.0));
-            let styled: Vec<Item> = items
-                .iter()
-                .copied()
-                .filter(|i| has_style(0, i.hash, i.variant))
-                .collect();
+            let styled: Vec<Item> = if use_has_style {
+                let has_style: extern "C" fn(u32, u32, u32) -> bool =
+                    core::mem::transmute(game_addr(HAS_STYLE_RVA));
+                items
+                    .iter()
+                    .copied()
+                    .filter(|i| has_style(0, i.hash, i.variant))
+                    .collect()
+            } else {
+                items.to_vec()
+            };
             if styled.is_empty() {
                 return 0;
             }
             let needs: extern "C" fn(u32, u32, u32) -> usize =
-                core::mem::transmute(game_addr(NEEDS.0));
-            let allow: extern "C" fn(u64) = core::mem::transmute(game_addr(ALLOW.0));
-            let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(ENTER.0));
-            let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(LEAVE.0));
+                core::mem::transmute(game_addr(NEEDS_RVA));
+            let allow: extern "C" fn(u64) = core::mem::transmute(game_addr(ALLOW_RVA));
+            let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(ENTER_RVA));
+            let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(LEAVE_RVA));
             let lock = game_addr(cmd::OUTFIT_LOCK);
             enter(lock);
             for i in &styled {
@@ -928,6 +1348,122 @@ mod game_tables {
             leave(lock);
             styled.len()
         }
+    }
+
+    pub fn ensure_set_group_published(group: u32, requested_groups: &mut BTreeSet<u32>) -> bool {
+        if group == 0 {
+            return false;
+        }
+        let mut m = Mem::default();
+        let sites_ok = prologue_ok(
+            &mut m,
+            "GROUP_IS_PUBLISHED",
+            GROUP_IS_PUBLISHED_RVA,
+            &GROUP_IS_PUBLISHED_BYTES,
+        ) && prologue_ok(&mut m, "DEFCAT_FIND", DEFCAT_FIND_RVA, &DEFCAT_FIND_BYTES)
+            && prologue_ok(
+                &mut m,
+                "RECORD_REQUEST",
+                RECORD_REQUEST_RVA,
+                &RECORD_REQUEST_BYTES,
+            );
+        if !sites_ok {
+            if !LOGGED_SETGROUP_MISMATCH.swap(true, Ordering::Relaxed) {
+                viper::log!(
+                    "combat-clothing-damage: set-group publisher sites differ on this build; using resident fallbacks"
+                );
+            }
+            return false;
+        }
+
+        // SAFETY: `GROUP_IS_PUBLISHED` verified above; read-only catalog query.
+        let is_published: extern "C" fn(u32) -> u8 =
+            unsafe { core::mem::transmute(game_addr(GROUP_IS_PUBLISHED_RVA)) };
+        if is_published(group) != 0 {
+            return true;
+        }
+
+        // Already requested asynchronously earlier this session -> wait in background, use fallback now.
+        if !requested_groups.insert(group) {
+            return false;
+        }
+
+        let Some(map) = m.get::<usize>(game_addr(SET_LIST_MAP_PTR)).filter(|&p| p != 0) else {
+            return false;
+        };
+        let nb = m.get::<u32>(map).unwrap_or(0) as usize;
+        let buckets = m.get::<usize>(map + 8).unwrap_or(0);
+        if nb == 0 || buckets == 0 || nb > (1 << 20) {
+            return false;
+        }
+        let mut sets: Vec<(u32, u32)> = Vec::new();
+        for b in 0..nb {
+            let e = buckets + b * 24;
+            if m.get::<u32>(e) != Some(group) {
+                continue;
+            }
+            let cnt = m.get::<u32>(e + 0x0C).unwrap_or(0) as usize;
+            let list = m.get::<usize>(e + 0x10).unwrap_or(0);
+            if cnt == 0 || list == 0 || cnt > 4096 {
+                continue;
+            }
+            for i in 0..cnt {
+                if let (Some(set), Some(def)) = (
+                    m.get::<u32>(list + i * 32),
+                    m.get::<u32>(list + i * 32 + 4),
+                ) {
+                    sets.push((set, def));
+                }
+            }
+        }
+        if sets.is_empty() {
+            return false;
+        }
+
+        // SAFETY: `DEFCAT_FIND` and `RECORD_REQUEST` verified above; called on script tick.
+        unsafe {
+            let def_find: extern "C" fn(u8, u32) -> usize =
+                core::mem::transmute(game_addr(DEFCAT_FIND_RVA));
+            let pick = sets
+                .iter()
+                .find(|&&(_, d)| d != 0 && def_find(0, d) == 0)
+                .unwrap_or(&sets[0])
+                .0;
+            let look = LookId {
+                hash: pick,
+                sub: group,
+                kind: 4,
+                flags: 4,
+                levels: 0,
+                unk: 0xFF,
+            };
+            let mut out = LookId::default();
+            let request: extern "C" fn(
+                *mut LookId,
+                *const LookId,
+                u8,
+                *const f32,
+                *const u64,
+                *const u64,
+            ) -> *mut LookId = core::mem::transmute(game_addr(RECORD_REQUEST_RVA));
+            request(
+                &mut out,
+                &look,
+                1,
+                ZERO_POS.0.as_ptr(),
+                NO_FUNCTOR.as_ptr(),
+                NO_FUNCTOR.as_ptr(),
+            );
+            if out == look {
+                viper::log!(
+                    "combat-clothing-damage: requested skin-tone set group {:08X} (set {:08X} of {} sets)",
+                    group,
+                    pick,
+                    sets.len(),
+                );
+            }
+        }
+        false
     }
 
     /// Collects all valid non-placeholder variants on a piece, walking `PARENT` inheritance
@@ -1058,10 +1594,10 @@ mod game_tables {
         None
     }
 
-    pub fn lookup_live_piece_slot(
+    pub fn lookup_live_piece_entry(
         kinds: &BTreeMap<u32, bool>,
         mut hash: u32,
-    ) -> Option<(ClothingSlot, u32)> {
+    ) -> Option<PieceEntry> {
         let mut m = Mem::default();
         let t: usize = m.get(game_addr(PIECES))?;
         if m.get::<u8>(t + 0x28)? != 1 {
@@ -1077,14 +1613,18 @@ mod game_tables {
             let rec = find_live_piece(&mut m, records, groups, n, hash)?;
             if let Some(kind) = m.get::<u32>(rec + PIECE_KIND).filter(|&k| k != 0) {
                 let kept = kinds.get(&kind).copied().unwrap_or(true);
-                return slot_for_kind(kind, kept).map(|slot| (slot, kind));
+                let slot = slot_for_kind(kind, kept);
+                if slot.is_some() || body_coverage_for_kind(kind).any() {
+                    return Some(PieceEntry { slot, kind });
+                }
+                return None;
             }
             hash = m.get::<u32>(rec + PARENT).filter(|&h| h != 0)?;
         }
         None
     }
 
-    pub fn read_game_clothing_slots() -> Option<(BTreeMap<u32, bool>, BTreeMap<u32, (ClothingSlot, u32)>)> {
+    pub fn read_game_clothing_slots() -> Option<(BTreeMap<u32, bool>, BTreeMap<u32, PieceEntry>)> {
         let mut m = Mem::default();
         if !sites_match(&mut m) {
             return None;
@@ -1095,8 +1635,9 @@ mod game_tables {
         for (&hash, &rec) in &pieces {
             let kind = kind_of(&mut m, &pieces, rec);
             let kept = kinds.get(&kind).copied().unwrap_or(true);
-            if let Some(slot) = slot_for_kind(kind, kept) {
-                out.insert(hash, (slot, kind));
+            let slot = slot_for_kind(kind, kept);
+            if slot.is_some() || body_coverage_for_kind(kind).any() {
+                out.insert(hash, PieceEntry { slot, kind });
             }
         }
         (!out.is_empty()).then_some((kinds, out))
@@ -1106,8 +1647,7 @@ mod game_tables {
     /// - `KIND_BODY_NIPPLES` / `KIND_BODY_NIPPLES_2`: female nipples
     /// - `KIND_BODY_GENITALS_2`: female vulva
     /// - `KIND_BODY_GENITALS`: male penis (all hashes recorded in `genital_hashes`, while only
-    ///   verified-wearable `0x7D49_E472` variants are queued for equipping so the engine never
-    ///   drops unwearable `mr1` shapes)
+    ///   verified-wearable `0x7D49_E472` variants are queued for random fallback equipping)
     ///
     /// Zero `NAMES` table reads; always includes guaranteed-resident base fallbacks.
     pub fn read_anatomical_pool() -> Option<AnatomicalPool> {
@@ -1198,7 +1738,13 @@ mod tests {
     fn known_appearance_menu_anchor_hashes_are_permanently_excluded() {
         let mut idx = ClothingIndex::default();
         for &h in &KNOWN_ANCHOR_HASHES {
-            idx.slots.insert(h, Some((ClothingSlot::Jewelry, KIND_BRACELETS)));
+            idx.slots.insert(
+                h,
+                Some(PieceEntry {
+                    slot: Some(ClothingSlot::Jewelry),
+                    kind: KIND_BRACELETS,
+                }),
+            );
             assert_eq!(idx.slot_of(h, &BTreeSet::new()), None, "anchor {h:#x} must never be strippable");
         }
         assert_eq!(resident_anchor_for(TargetProfile::Jason).unwrap().hash, 0xBD78_0BCC);
@@ -1221,8 +1767,20 @@ mod tests {
         assert!(protected.contains(&0xDEAD_BEEF));
 
         let mut idx = ClothingIndex::default();
-        idx.slots.insert(0xAABB_CCDD, Some((ClothingSlot::Accessories, KIND_HEADPHONES)));
-        idx.slots.insert(0x1122_3344, Some((ClothingSlot::Top, KIND_SHIRTS)));
+        idx.slots.insert(
+            0xAABB_CCDD,
+            Some(PieceEntry {
+                slot: Some(ClothingSlot::Accessories),
+                kind: KIND_HEADPHONES,
+            }),
+        );
+        idx.slots.insert(
+            0x1122_3344,
+            Some(PieceEntry {
+                slot: Some(ClothingSlot::Top),
+                kind: KIND_SHIRTS,
+            }),
+        );
         idx.protected_hashes = protected;
 
         let extra = BTreeSet::from([0x1122_3344]);
@@ -1232,7 +1790,63 @@ mod tests {
     }
 
     #[test]
-    fn npc_anatomy_plan_handles_bra_dress_pants_male_and_hidden_variants() {
+    fn hook_tolerant_prologue_accepts_exact_e9_ff25_and_rejects_mismatches() {
+        const WANT: [u8; 32] = [
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69,
+            0x1C, 0x48, 0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48,
+            0x89, 0xCE, 0x48, 0x8B,
+        ];
+        assert_eq!(check_prologue(&WANT, &WANT), PrologueMatch::Exact);
+
+        // E9 rel32 + 0xCC padding (LMB 0.9.1 / third-party sysCritSec_Lock detour).
+        let mut e9_hook = WANT;
+        e9_hook[..5].copy_from_slice(&[0xE9, 0x11, 0x22, 0x33, 0x44]);
+        e9_hook[5..12].fill(0xCC);
+        assert_eq!(check_prologue(&e9_hook, &WANT), PrologueMatch::Hooked);
+
+        // FF 25 00 00 00 00 <abs64> + 0x90 padding.
+        let mut ff25_hook = WANT;
+        ff25_hook[..14].copy_from_slice(&[
+            0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x00, 0x00,
+        ]);
+        ff25_hook[14..16].fill(0x90);
+        assert_eq!(check_prologue(&ff25_hook, &WANT), PrologueMatch::Hooked);
+
+        // Detour with a corrupted trailing byte -> genuine mismatch!
+        let mut bad_tail = e9_hook;
+        bad_tail[24] ^= 0xFF;
+        assert!(matches!(check_prologue(&bad_tail, &WANT), PrologueMatch::Mismatch(_)));
+
+        // Non-jump mismatch at offset 7 -> genuine mismatch!
+        let mut non_jump = WANT;
+        non_jump[7] ^= 0x01;
+        assert_eq!(check_prologue(&non_jump, &WANT), PrologueMatch::Mismatch(7));
+    }
+
+    #[test]
+    fn armor_bikini_and_tights_coverage_refinement() {
+        assert_eq!(body_coverage_for_kind(KIND_ARMOR_TORSO), BodyCoverage { chest: true, lower: false });
+        assert_eq!(body_coverage_for_kind(KIND_ARMOR_LEG), BodyCoverage { chest: false, lower: true });
+        assert_eq!(body_coverage_for_kind(KIND_BIKINI), BodyCoverage { chest: true, lower: true });
+        assert_eq!(body_coverage_for_kind(KIND_TIGHTS), BodyCoverage { chest: false, lower: true });
+
+        // Armor is NOT strippable via slot_for_kind, yet still registers coverage in ClothingIndex!
+        assert_eq!(slot_for_kind(KIND_ARMOR_TORSO, false), None);
+        assert_eq!(slot_for_kind(KIND_ARMOR_LEG, false), None);
+        let mut idx = ClothingIndex::default();
+        idx.slots.insert(
+            0x5555_0001,
+            Some(PieceEntry {
+                slot: None,
+                kind: KIND_ARMOR_TORSO,
+            }),
+        );
+        assert_eq!(idx.slot_of(0x5555_0001, &BTreeSet::new()), None);
+        assert_eq!(idx.coverage_of(0x5555_0001), BodyCoverage { chest: true, lower: false });
+    }
+
+    #[test]
+    fn npc_anatomy_plan_handles_bra_dress_pants_male_skin_tone_and_hidden_variants() {
         let pool = AnatomicalPool::with_guaranteed_defaults();
         let mut rng = Rng::new(99);
 
@@ -1244,6 +1858,7 @@ mod tests {
             &[],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert!(plan.is_empty());
 
@@ -1255,6 +1870,7 @@ mod tests {
             &[],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert_eq!(plan.add_items, alloc::vec![(BASE_FEMALE_NIPPLES, BASE_FEMALE_NIPPLES)]);
 
@@ -1266,6 +1882,7 @@ mod tests {
             &[],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert_eq!(
             plan.add_items,
@@ -1284,6 +1901,7 @@ mod tests {
             &[],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert_eq!(plan.add_items, alloc::vec![(BASE_MALE_GENITALS, BASE_MALE_GENITALS)]);
         let plan = plan_npc_anatomy(
@@ -1293,6 +1911,7 @@ mod tests {
             &[],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert!(plan.is_empty());
 
@@ -1305,6 +1924,7 @@ mod tests {
             &[hidden_gen],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert_eq!(plan.unhide_hashes, alloc::vec![BASE_FEMALE_GENITALS.hash]);
         assert!(plan.add_items.is_empty());
@@ -1317,26 +1937,80 @@ mod tests {
             &[BASE_FEMALE_GENITALS],
             &pool,
             &mut rng,
+            |_| true,
         );
         assert!(plan.is_empty());
 
-        // 7. Extra catalog candidate pairs with the guaranteed base fallback.
-        let mut custom_pool = AnatomicalPool::with_guaranteed_defaults();
-        let extra_nip = Item { hash: 0x768F_20FB, variant: USUAL_VARIANT };
-        custom_pool.female_nipples = alloc::vec![extra_nip];
+        // 7. `BY_LOWER` skin-tone match: deep-brown fr1 bodylower (`0x19C2_5032`) with published
+        //    set groups picks exact skin-matched nipples (`0x42D6_759A`) + vulva (`0xCDA1_A082`),
+        //    each paired with its guaranteed resident base fallback!
+        let dark_lower = Item { hash: 0x19C2_5032, variant: USUAL_VARIANT };
+        let mut queried_groups = Vec::new();
         let plan = plan_npc_anatomy(
             true,
-            body_coverage_for_kind(KIND_JACKETS),
+            body_coverage_for_kind(KIND_DRESS),
             BodyCoverage::default(),
-            &[],
-            &custom_pool,
+            &[dark_lower],
+            &pool,
             &mut rng,
+            |g| {
+                queried_groups.push(g);
+                true
+            },
         );
-        assert_eq!(plan.add_items, alloc::vec![(extra_nip, BASE_FEMALE_NIPPLES)]);
+        assert_eq!(queried_groups, alloc::vec![0x90E5_D421, 0x972A_6409]);
+        assert_eq!(
+            plan.add_items,
+            alloc::vec![
+                (Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }, BASE_FEMALE_NIPPLES),
+                (Item { hash: 0xCDA1_A082, variant: USUAL_VARIANT }, BASE_FEMALE_GENITALS),
+            ]
+        );
 
-        // 8. `coverage_of` still detects remaining underwear even when excluded from stripping.
+        // 8. When a set group is NOT yet published, `plan_npc_anatomy` requests it in background
+        //    and immediately falls back to guaranteed resident pieces with zero stall!
+        let mr1_lower = Item { hash: 0x952F_57C7, variant: USUAL_VARIANT };
+        let mut req_mr1 = Vec::new();
+        let plan = plan_npc_anatomy(
+            false,
+            body_coverage_for_kind(KIND_PANTS),
+            BodyCoverage::default(),
+            &[mr1_lower],
+            &pool,
+            &mut rng,
+            |g| {
+                req_mr1.push(g);
+                false
+            },
+        );
+        assert_eq!(req_mr1, alloc::vec![0x3333_5AD2]);
+        assert_eq!(plan.add_items, alloc::vec![(BASE_MALE_GENITALS, BASE_MALE_GENITALS)]);
+
+        // 9. When the `mr1` set group IS published, picks exact skin-matched male piece (`0xF0B4_20A0`)
+        //    paired with `BASE_MALE_GENITALS` fallback.
+        let plan = plan_npc_anatomy(
+            false,
+            body_coverage_for_kind(KIND_PANTS),
+            BodyCoverage::default(),
+            &[mr1_lower],
+            &pool,
+            &mut rng,
+            |_| true,
+        );
+        assert_eq!(
+            plan.add_items,
+            alloc::vec![(Item { hash: 0xF0B4_20A0, variant: USUAL_VARIANT }, BASE_MALE_GENITALS)]
+        );
+
+        // 10. `coverage_of` still detects remaining underwear even when excluded from stripping.
         let mut idx = ClothingIndex::default();
-        idx.slots.insert(0x3333_0001, Some((ClothingSlot::Underwear, KIND_UNDIES)));
+        idx.slots.insert(
+            0x3333_0001,
+            Some(PieceEntry {
+                slot: Some(ClothingSlot::Underwear),
+                kind: KIND_UNDIES,
+            }),
+        );
         idx.protected_hashes.insert(0x3333_0001);
         assert_eq!(idx.slot_of(0x3333_0001, &BTreeSet::new()), None);
         assert_eq!(idx.coverage_of(0x3333_0001), BodyCoverage { chest: false, lower: true });

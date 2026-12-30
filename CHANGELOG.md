@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1-beta.2
+
+- Improved **NPC Anatomical Details (Beta)** compatibility on **LMB 0.9.1** and multi-mod setups + added exact skin-tone matching:
+  - Added hook-tolerant 32-byte prologue verification (`check_prologue`) on `NEEDS`, `ALLOW`, `ENTER` (`sysCritSec_Lock` at `0x0000_4B40`), `LEAVE`, `HAS_STYLE`, and `ARCHETYPE` (accepts standard `E9 rel32` / `FF 25 abs64` detours + `0xCC`/`0x90` padding with intact trailing bytes, logging once when calling through another mod's hook) so charlock whitelisting no longer silently skips when `sysCritSec_Lock` is hooked.
+  - Added a 136-entry `BY_LOWER` skin-tone mapping table (8 `fr1` female tone sets + 3 `mr1` male tone sets) plus a non-blocking lazy outfit set-group publisher (`OutfitSetGroup_IsPublished` + `OutfitRecord_Request` — zero hooks, zero patches): uses the NPC's exact skin-tone-matched anatomy when its set group is published, and streams unpublished groups asynchronously in the background while immediately applying guaranteed-resident base fallbacks (`0xC4A50FF5` / `0x5BA5864B` / `0x7D49E472`) with zero stall.
+  - Refined chest/lower body coverage detection to also recognize `armortorso` (`0xF8BB65BE`), `armorleg` (`0x8E88BCDE`), `bikini` (`0x4629D693`), and `tights` (`0x4217F5C3`) without making tactical armor strippable.
+
 ## v0.2.1-beta.1
 
 - Fixed **NPC Anatomical Details (Beta)** not applying on stripped adult NPCs:
