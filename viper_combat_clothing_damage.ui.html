@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Combat Clothing Damage v0.2.1-beta.3 — Settings</title>
+  <title>Combat Clothing Damage v0.2.1-beta.4 — Settings</title>
   <style>
     :root {
       color-scheme: dark;
@@ -237,8 +237,12 @@
       <input id="auto_restore_on_death_reload" type="checkbox" checked />
     </div>
     <div class="row">
-      <label>Anti-Reset Anchor Protection <span class="hint">Keeps a tiny unobtrusive gender-matched anchor when bare so equipping armor or Hat/Glasses/Mask never resets your outfit.</span></label>
+      <label>Anti-Reset Anchor Protection <span class="hint">Keeps a tiny unobtrusive gender-matched anchor when bare so equipping armor or Hat/Glasses/Mask never resets your outfit (auto-cleared when normal clothes return).</span></label>
       <input id="anti_reset_anchor" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>Auto-Repair &amp; Clear Anchor on Wardrobe Open <span class="hint">Automatically repairs combat clothing damage &amp; clears leftover anchors when opening the Safehouse Wardrobe so saving outfits always succeeds.</span></label>
+      <input id="auto_repair_on_wardrobe_open" type="checkbox" checked />
     </div>
     <div class="row">
       <label>NPC Anatomical Details (Beta) <span class="hint">Opt-in: equips random gender-matched native RAGE9 body details (inherits NPC skin tone) when adult NPCs are stripped.</span></label>
@@ -246,7 +250,7 @@
     </div>
   </div>
 
-  <div id="status" class="status">Combat Clothing Damage v0.2.1-beta.3 — Ready.</div>
+  <div id="status" class="status">Combat Clothing Damage v0.2.1-beta.4 — Ready.</div>
 
   <script>
     const PROFILES = [
@@ -296,7 +300,8 @@
       'enabled', 'affect_player', 'affect_npcs', 'damaged_before_removal', 'random_order',
       ...SLOT_IDS,
       'notify_damage', 'notify_removal', 'player_play_sfx', 'npc_play_sfx', 'npc_sfx_3d',
-      'auto_restore_on_death_reload', 'anti_reset_anchor', 'npc_anatomical_details'
+      'auto_restore_on_death_reload', 'anti_reset_anchor', 'auto_repair_on_wardrobe_open',
+      'npc_anatomical_details'
     ];
     const INTS = [
       'npc_radius_m', 'chance_bladed', 'chance_explosion', 'chance_firearm',

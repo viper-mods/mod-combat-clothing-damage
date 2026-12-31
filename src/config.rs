@@ -464,6 +464,9 @@ pub struct Config {
     /// wearable garment is stripped so equipping armor or Hat/Glasses/Mask never triggers
     /// RAGE9's 0-clothing default-outfit reset.
     pub anti_reset_anchor: bool,
+    /// Automatically repairs combat clothing damage & clears any leftover anti-reset anchor
+    /// when opening the native Safehouse Wardrobe so Wardrobe outfit saving always succeeds.
+    pub auto_repair_on_wardrobe_open: bool,
     /// Opt-in: equips randomized gender-matched native RAGE9 body details (`bodynipples` /
     /// `bodygenitals`) on stripped adult NPCs (inherits each NPC's own native skin tone).
     pub npc_anatomical_details: bool,
@@ -500,6 +503,7 @@ impl Default for Config {
             npc_sfx_3d: true,
             auto_restore_on_death_reload: true,
             anti_reset_anchor: true,
+            auto_repair_on_wardrobe_open: true,
             npc_anatomical_details: false,
         }
     }
@@ -639,6 +643,7 @@ npc_sfx_range_m = {}\n\
 npc_sfx_3d = {}\n\
 auto_restore_on_death_reload = {}\n\
 anti_reset_anchor = {}\n\
+auto_repair_on_wardrobe_open = {}\n\
 npc_anatomical_details = {}\n",
             hashes.join(","),
             self.cooldown_ms,
@@ -651,6 +656,7 @@ npc_anatomical_details = {}\n",
             self.npc_sfx_3d,
             self.auto_restore_on_death_reload,
             self.anti_reset_anchor,
+            self.auto_repair_on_wardrobe_open,
             self.npc_anatomical_details,
         ));
         out
@@ -744,6 +750,7 @@ npc_anatomical_details = {}\n",
                 "npc_sfx_3d" => if let Some(b) = parse_bool(val) { cfg.npc_sfx_3d = b; },
                 "auto_restore_on_death_reload" => if let Some(b) = parse_bool(val) { cfg.auto_restore_on_death_reload = b; },
                 "anti_reset_anchor" => if let Some(b) = parse_bool(val) { cfg.anti_reset_anchor = b; },
+                "auto_repair_on_wardrobe_open" => if let Some(b) = parse_bool(val) { cfg.auto_repair_on_wardrobe_open = b; },
                 "npc_anatomical_details" => if let Some(b) = parse_bool(val) { cfg.npc_anatomical_details = b; },
                 _ => {
                     for profile in [TargetProfile::Jason, TargetProfile::Lucia, TargetProfile::Npc] {
@@ -1206,6 +1213,115 @@ pub const fn needs_anti_reset_anchor(
     enabled && remaining_wearables == 0 && !already_has_anchor
 }
 
+/// Returns which leftover anti-reset anchor hashes currently worn on the player should be
+/// automatically stripped now that the player is wearing normal clothing (`wearable_count > 0`).
+///
+/// - Never strips an anchor while the player is bare (`wearable_count == 0`).
+/// - Preserves any anchor hash that was already present in `original_pre_combat_hashes`
+///   (unless it matches `injected_anchor`).
+/// - Always clears our own `injected_anchor` and the two primary CCD-injected anchors
+///   (`0x71FA_0D78` Lucia's restricted prison anklet, `0xBD78_0BCC` Jason's bangle) whenever
+///   normal clothing returns (including leftovers from prior sessions), plus any of the 5
+///   known anchors that appeared after combat began.
+pub fn auto_clear_anchors_for_clothed_player(
+    worn_hashes: &[u32],
+    wearable_count: usize,
+    injected_anchor: Option<u32>,
+    player_damaged: bool,
+    original_pre_combat_hashes: Option<&[u32]>,
+    known_anchors: &[u32],
+    primary_injected_anchors: &[u32],
+) -> Vec<u32> {
+    if wearable_count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &h in worn_hashes {
+        if !known_anchors.contains(&h) || out.contains(&h) {
+            continue;
+        }
+        let was_original = original_pre_combat_hashes.is_some_and(|orig| orig.contains(&h));
+        let is_ours = injected_anchor == Some(h);
+        let is_primary = primary_injected_anchors.contains(&h);
+        let clear = is_ours || (!was_original && (is_primary || player_damaged));
+        if clear {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Returns all known anti-reset anchor hashes currently worn on the player (for explicit
+/// 1-click `Repair Outfit & Clear Anchor (Fix Wardrobe Save)` and Wardrobe-open repair).
+pub fn collect_worn_anchors(worn_hashes: &[u32], known_anchors: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &h in worn_hashes {
+        if known_anchors.contains(&h) && !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Action returned by [`WardrobeRepairMachine::poll`] when the native Safehouse Wardrobe opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WardrobeAction {
+    None,
+    /// Player has combat damage + a pristine snapshot -> restore snapshot & clear anchors.
+    RestoreAndClear,
+    /// Player has no snapshot (or isn't damaged), but wears a leftover anchor -> strip anchors.
+    ClearAnchorsOnly,
+}
+
+/// Rising-edge detector for GTA VI's native Safehouse Wardrobe (`SHOP_MENU` `0x4CE0_2008`):
+/// triggers repair/anchor-clear ONCE when the Wardrobe opens (never fighting the player while
+/// browsing tabs), with a short debounce against UI transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WardrobeRepairMachine {
+    was_open: bool,
+    last_repair_ms: Option<u64>,
+}
+
+impl WardrobeRepairMachine {
+    const DEBOUNCE_MS: u64 = 1500;
+
+    pub fn poll(
+        &mut self,
+        now_ms: u64,
+        wardrobe_open: bool,
+        enabled: bool,
+        player_damaged: bool,
+        has_snapshot: bool,
+        has_leftover_anchor: bool,
+    ) -> WardrobeAction {
+        let rising_edge = wardrobe_open && !self.was_open;
+        self.was_open = wardrobe_open;
+        if !enabled || !rising_edge {
+            return WardrobeAction::None;
+        }
+        if let Some(prev) = self.last_repair_ms {
+            if now_ms.saturating_sub(prev) < Self::DEBOUNCE_MS {
+                return WardrobeAction::None;
+            }
+        }
+        let action = if player_damaged && has_snapshot {
+            WardrobeAction::RestoreAndClear
+        } else if has_leftover_anchor || player_damaged {
+            WardrobeAction::ClearAnchorsOnly
+        } else {
+            WardrobeAction::None
+        };
+        if action != WardrobeAction::None {
+            self.last_repair_ms = Some(now_ms);
+        }
+        action
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,6 +1503,7 @@ mod tests {
             npc_sfx_3d: false,
             auto_restore_on_death_reload: false,
             anti_reset_anchor: false,
+            auto_repair_on_wardrobe_open: false,
             npc_anatomical_details: true,
         };
         orig.jason_slots.masks = false;
@@ -1493,5 +1610,104 @@ mod tests {
         assert!(!needs_anti_reset_anchor(true, 1, false));
         assert!(!needs_anti_reset_anchor(true, 0, true));
         assert!(!needs_anti_reset_anchor(false, 0, false));
+    }
+
+    #[test]
+    fn auto_clear_leftover_anchor_strips_when_clothed_and_keeps_while_bare() {
+        const KNOWN: [u32; 5] = [0xBD78_0BCC, 0x3C0C_BB33, 0x82F4_0164, 0x71FA_0D78, 0x2416_B112];
+        const PRIMARY: [u32; 2] = [0xBD78_0BCC, 0x71FA_0D78];
+
+        // While bare (0 wearables), NEVER auto-clear the anchor.
+        assert!(auto_clear_anchors_for_clothed_player(
+            &[0x71FA_0D78],
+            0,
+            Some(0x71FA_0D78),
+            true,
+            None,
+            &KNOWN,
+            &PRIMARY,
+        )
+        .is_empty());
+
+        // Once normal clothes return (wearable_count > 0), Lucia's injected prison anklet MUST be cleared!
+        assert_eq!(
+            auto_clear_anchors_for_clothed_player(
+                &[0x1111_0001, 0x71FA_0D78],
+                1,
+                Some(0x71FA_0D78),
+                true,
+                Some(&[0x1111_0001]),
+                &KNOWN,
+                &PRIMARY,
+            ),
+            alloc::vec![0x71FA_0D78]
+        );
+
+        // Even after a restart/reload (injected_anchor == None, player_damaged == false),
+        // a leftover primary anchor (0x71FA_0D78 or 0xBD78_0BCC) worn with clothes is auto-cleared!
+        assert_eq!(
+            auto_clear_anchors_for_clothed_player(
+                &[0x1111_0001, 0xBD78_0BCC],
+                2,
+                None,
+                false,
+                None,
+                &KNOWN,
+                &PRIMARY,
+            ),
+            alloc::vec![0xBD78_0BCC]
+        );
+
+        // A ring the player genuinely wore BEFORE combat is preserved if not injected by us.
+        assert!(auto_clear_anchors_for_clothed_player(
+            &[0x1111_0001, 0x2416_B112],
+            2,
+            None,
+            true,
+            Some(&[0x1111_0001, 0x2416_B112]),
+            &KNOWN,
+            &PRIMARY,
+        )
+        .is_empty());
+
+        // Explicit 1-click collect_worn_anchors finds ALL 5 anchor hashes unconditionally.
+        assert_eq!(
+            collect_worn_anchors(&[0x1111_0001, 0x71FA_0D78, 0x2416_B112], &KNOWN),
+            alloc::vec![0x71FA_0D78, 0x2416_B112]
+        );
+    }
+
+    #[test]
+    fn wardrobe_open_machine_triggers_once_on_rising_edge_and_debounces() {
+        let mut sm = WardrobeRepairMachine::default();
+
+        // Closed -> nothing.
+        assert_eq!(sm.poll(1000, false, true, true, true, true), WardrobeAction::None);
+
+        // Rising edge with combat damage + snapshot -> RestoreAndClear!
+        assert_eq!(
+            sm.poll(2000, true, true, true, true, true),
+            WardrobeAction::RestoreAndClear
+        );
+
+        // Staying open while browsing tabs -> NEVER re-triggers!
+        assert_eq!(sm.poll(2200, true, true, true, true, true), WardrobeAction::None);
+        assert_eq!(sm.poll(5000, true, true, true, true, true), WardrobeAction::None);
+
+        // Close Wardrobe -> reopen within debounce (1500 ms after last_repair_ms=2000) is past now at 5200.
+        assert_eq!(sm.poll(5100, false, true, false, false, true), WardrobeAction::None);
+        // Reopen with leftover anchor only (no damage/snapshot) -> ClearAnchorsOnly!
+        assert_eq!(
+            sm.poll(5200, true, true, false, false, true),
+            WardrobeAction::ClearAnchorsOnly
+        );
+
+        // Close & reopen immediately within 1500 ms debounce -> suppressed.
+        assert_eq!(sm.poll(5500, false, true, false, false, true), WardrobeAction::None);
+        assert_eq!(sm.poll(6000, true, true, false, false, true), WardrobeAction::None);
+
+        // Toggle OFF -> never triggers.
+        assert_eq!(sm.poll(8000, false, false, true, true, true), WardrobeAction::None);
+        assert_eq!(sm.poll(9000, true, false, true, true, true), WardrobeAction::None);
     }
 }

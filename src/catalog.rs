@@ -315,13 +315,18 @@ pub fn check_prologue(live: &[u8], want: &[u8]) -> PrologueMatch {
 /// Verified Appearance Menu v2.1.0 / `bbc-mods` resident anchor accessory hashes.
 /// Permanently excluded from combat clothing damage so we NEVER strip another mod's
 /// (or our own) anti-outfit-reset anchor — even when `Jewelry` is enabled.
-#[cfg(test)]
 pub const KNOWN_ANCHOR_HASHES: [u32; 5] = [
     0xBD78_0BCC, // braceletbangle_mr1_002_large_ws00_full (Jason, bbc-safe)
     0x3C0C_BB33, // ringssignet_mr1_002_regular_ws00_full (Jason)
     0x82F4_0164, // ringsassort_mr1_009_regular_ws00_full (Jason)
-    0x71FA_0D78, // ankletsprison_fr1_000_large_ws00_full (Lucia, bbc-safe)
+    0x71FA_0D78, // ankletsprison_fr1_000_large_ws00_full (Lucia, bbc-safe; restricted story anklet!)
     0x2416_B112, // ringsassort_fr1_004_regular_ws00_full (Lucia)
+];
+
+/// The two primary resident anchors injected by Combat Clothing Damage (`resident_anchor_for`).
+pub const INJECTED_ANCHOR_HASHES: [u32; 2] = [
+    0xBD78_0BCC, // Jason
+    0x71FA_0D78, // Lucia (restricted story prison anklet -> blocks Wardrobe save if left on!)
 ];
 
 /// Returns `true` if `hash` is one of the verified Appearance Menu / `bbc-mods` anchor accessories.
@@ -1041,6 +1046,19 @@ pub fn ensure_set_group_published(_group: u32, _requested_groups: &mut BTreeSet<
     false
 }
 
+/// Read-only check whether GTA VI's native `SHOP_MENU` (`0x4CE0_2008`, Safehouse Wardrobe /
+/// clothing shops) `UIApp` is currently active on screen (`byte [app + 0x3A] == 2` in
+/// `g_UiAppMgr` at `0x0999_ABD8`). Zero hooks, zero patches, every pointer OS-verified.
+#[cfg(not(test))]
+pub fn is_wardrobe_or_shop_open() -> bool {
+    game_tables::is_shop_menu_active()
+}
+
+#[cfg(test)]
+pub fn is_wardrobe_or_shop_open() -> bool {
+    false
+}
+
 #[cfg(not(test))]
 fn read_appearance_menu_protected_hashes() -> BTreeSet<u32> {
     use alloc::string::String;
@@ -1156,6 +1174,11 @@ mod game_tables {
     ];
     const SET_LIST_MAP_PTR: u32 = 0x078A_9640;
 
+    /// Verified GTA VI 1.0.2.1 `g_UiAppMgr` pointer and `SHOP_MENU` (Safehouse Wardrobe /
+    /// clothing stores) `UIApp` hash (`byte [app + 0x3A] == 2` when active on screen).
+    const UIAPP_MGR_PTR: u32 = 0x0999_ABD8;
+    const SHOP_MENU_APP_HASH: u32 = 0x4CE0_2008;
+
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq, Default)]
     struct LookId {
@@ -1224,6 +1247,25 @@ mod game_tables {
         SITES
             .iter()
             .all(|&(rva, want)| m.get::<[u8; 7]>(game_addr(rva)) == Some(want))
+    }
+
+    pub fn is_shop_menu_active() -> bool {
+        let mut m = Mem::default();
+        let Some(mgr) = m.get::<usize>(game_addr(UIAPP_MGR_PTR)).filter(|&p| p != 0) else {
+            return false;
+        };
+        let Some(entries) = m.get::<usize>(mgr + 0x20).filter(|&p| p != 0) else {
+            return false;
+        };
+        let count = m.get::<u16>(mgr + 0x28).unwrap_or(0).min(64) as usize;
+        for i in 0..count {
+            if m.get::<u32>(entries + i * 16) == Some(SHOP_MENU_APP_HASH) {
+                if let Some(app) = m.get::<usize>(entries + i * 16 + 8).filter(|&p| p != 0) {
+                    return m.get::<u8>(app + 0x3A) == Some(2);
+                }
+            }
+        }
+        false
     }
 
     fn prologue_ok(m: &mut Mem, name: &'static str, rva: u32, want: &[u8]) -> bool {

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1-beta.4
+
+- Fixed native Safehouse Wardrobe `"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"` errors caused by leftover unowned anti-reset anchors (`0x71FA_0D78` Lucia's restricted story prison anklet, `0xBD78_0BCC` Jason's bangle, `0x3C0C_BB33`, `0x82F4_0164`, `0x2416_B112`) or torn combat outfits:
+  - **Auto-clear leftover anchor when clothes return**: automatically strips injected anti-reset anchors as soon as the player is wearing normal clothing (`wearable_count > 0`) using a zero-overhead `PED_IS_WEARING` pre-check so anchors never linger after combat (while keeping them intact when completely bare).
+  - **New toggle: `Auto-Repair & Clear Anchor on Wardrobe Open`** (`auto_repair_on_wardrobe_open`, default **ON**, in-game Mod Menu + Launcher UI): detects native Safehouse Wardrobe open (`SHOP_MENU` `0x4CE0_2008` via read-only `g_UiAppMgr` check, zero hooks, rising-edge debounced) and automatically repairs combat damage / strips any leftover anchor so Wardrobe saving succeeds seamlessly.
+  - **Upgraded 1-click menu action (and hotkey): `Repair Outfit & Clear Anchor (Fix Wardrobe Save)`**: restores the pre-combat snapshot if damaged AND strips all leftover anti-reset anchors even if the player already changed clothes after combat.
+
 ## v0.2.1-beta.3
 
 - Split **Tear / Rip SFX** into two independent toggles (with full backwards-compatibility for legacy `play_sfx` configs):

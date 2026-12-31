@@ -34,16 +34,19 @@ use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKin
 #[cfg(not(test))]
 use crate::catalog::USUAL_VARIANT;
 use crate::catalog::{
-    allow_items_batched, ensure_set_group_published, is_known_anchor_hash, ped_adult_gender_of,
-    plan_npc_anatomy, resident_anchor_for, BodyCoverage, ClothingIndex,
+    allow_items_batched, ensure_set_group_published, is_known_anchor_hash,
+    is_wardrobe_or_shop_open, ped_adult_gender_of, plan_npc_anatomy, resident_anchor_for,
+    BodyCoverage, ClothingIndex, INJECTED_ANCHOR_HASHES, KNOWN_ANCHOR_HASHES,
 };
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
 use crate::config::{
-    apply_hit_damage, classify_hit_multi, classify_weapon_group, cycle_npc_sfx_range,
-    effective_chance_pct, needs_anti_reset_anchor, parse_hex_hash_list, select_target_piece,
-    AttackerObservation, AutoRestoreMachine, ClothingSlot, Config, CooldownGate, DamageCategory,
-    HitOutcome, PriorityPreset, RestoreTrigger, Rng, TargetProfile, WornPiece,
+    apply_hit_damage, auto_clear_anchors_for_clothed_player, classify_hit_multi,
+    classify_weapon_group, collect_worn_anchors, cycle_npc_sfx_range, effective_chance_pct,
+    needs_anti_reset_anchor, parse_hex_hash_list, select_target_piece, AttackerObservation,
+    AutoRestoreMachine, ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome,
+    PriorityPreset, RestoreTrigger, Rng, TargetProfile, WardrobeAction, WardrobeRepairMachine,
+    WornPiece,
 };
 use crate::sfx::{
     compute_spatial_gains, AudioArbiter, AudioListener, PendingRipAudio, RipCue, SpatialGains,
@@ -60,6 +63,9 @@ const MAX_TRACKED_NPCS: usize = 24;
 /// Delay after `PED_APPLY_OUTFIT_REQUEST` before releasing the script `Outfit` handle
 /// (matches Appearance Menu & Outfit Tools so RAGE9 finishes consuming the request cleanly).
 const OUTFIT_FREE_MS: u64 = 2000;
+/// Periodic interval (ms) for checking if a pre-existing leftover anti-reset anchor is worn
+/// alongside normal clothing (uses fast `PED_IS_WEARING` with zero outfit-handle overhead).
+const ANCHOR_SWEEP_MS: u64 = 1500;
 
 const PAGE_MAIN: u32 = 1;
 const PAGE_CHANCES: u32 = 2;
@@ -134,6 +140,12 @@ struct State {
     player_snapshot: Option<(Model, Vec<Item>)>,
     /// Whether the player's clothing has been damaged or removed since the last snapshot/restore.
     player_damaged: bool,
+    /// Resident anti-reset anchor hash injected by this mod on bare strip (`0xBD78_0BCC` / `0x71FA_0D78`).
+    injected_anchor: Option<u32>,
+    /// Last timestamp we checked for a leftover anti-reset anchor while the player wears clothes.
+    last_anchor_sweep_ms: u64,
+    /// Rising-edge detector for native Safehouse Wardrobe auto-repair & anchor clearing.
+    wardrobe_repair: WardrobeRepairMachine,
     /// Last seen player ped key (detects silent ped-handle resets across save reloads).
     last_player_key: Option<PedKey>,
     /// Last poll timestamp (detects loading screen / savegame reload gaps).
@@ -166,6 +178,9 @@ impl State {
             shot_tracker: BTreeMap::new(),
             player_snapshot: None,
             player_damaged: false,
+            injected_anchor: None,
+            last_anchor_sweep_ms: 0,
+            wardrobe_repair: WardrobeRepairMachine::default(),
             last_player_key: None,
             last_tick_ms: None,
             npc_strips_total: 0,
@@ -238,6 +253,10 @@ impl State {
             self.cfg.auto_restore_on_death_reload,
         );
         let _ = s.set("anti_reset_anchor", self.cfg.anti_reset_anchor);
+        let _ = s.set(
+            "auto_repair_on_wardrobe_open",
+            self.cfg.auto_repair_on_wardrobe_open,
+        );
         let _ = s.set("npc_anatomical_details", self.cfg.npc_anatomical_details);
         let _ = s.save();
     }
@@ -268,6 +287,7 @@ impl State {
     fn clear_player_damage_state(&mut self, player_key: PedKey) {
         self.player_damaged = false;
         self.player_snapshot = None;
+        self.injected_anchor = None;
         if let Some(t) = self.tracked.get_mut(&player_key) {
             t.item_hp.clear();
             t.original_items = None;
@@ -276,9 +296,99 @@ impl State {
         }
     }
 
+    /// Auto-clears any leftover anti-reset anchor (`0x71FA_0D78`, `0xBD78_0BCC`, etc.) the moment
+    /// the player is wearing normal clothing (`wearable_count > 0`) so it never lingers after
+    /// combat or blocks Safehouse Wardrobe saving. Uses fast `PED_IS_WEARING` pre-check so normal
+    /// ticks allocate zero `Outfit` handles.
+    fn sweep_leftover_anchors(&mut self, g: &Game<'_>, player_ped: &Ped<'_>, now: u64) {
+        if self.restoring {
+            return;
+        }
+        let check_now = self.injected_anchor.is_some()
+            || now.saturating_sub(self.last_anchor_sweep_ms) >= ANCHOR_SWEEP_MS;
+        if !check_now {
+            return;
+        }
+        self.last_anchor_sweep_ms = now;
+
+        // Fast zero-allocation pre-check: does the player even wear any candidate anchor right now?
+        let mut maybe_wearing = false;
+        if let Some(inj) = self.injected_anchor {
+            if player_ped.is_wearing(inj).unwrap_or(false) {
+                maybe_wearing = true;
+            }
+        }
+        if !maybe_wearing {
+            for &h in &INJECTED_ANCHOR_HASHES {
+                if player_ped.is_wearing(h).unwrap_or(false) {
+                    maybe_wearing = true;
+                    break;
+                }
+            }
+        }
+        if !maybe_wearing && self.player_damaged {
+            for &h in &KNOWN_ANCHOR_HASHES {
+                if player_ped.is_wearing(h).unwrap_or(false) {
+                    maybe_wearing = true;
+                    break;
+                }
+            }
+        }
+        if !maybe_wearing {
+            if let Some(inj) = self.injected_anchor {
+                if !player_ped.is_wearing(inj).unwrap_or(false) {
+                    self.injected_anchor = None;
+                }
+            }
+            return;
+        }
+
+        let Ok(outfit) = Outfit::of(g, player_ped) else {
+            return;
+        };
+        let items = outfit.items(g);
+        outfit.release(g);
+
+        let worn_hashes: Vec<u32> = items.iter().map(|i| i.hash).collect();
+        let wearable_count = worn_hashes
+            .iter()
+            .filter(|&&h| self.catalog.slot_of(h, &self.cfg.excluded_hashes).is_some())
+            .count();
+        let orig_hashes: Option<Vec<u32>> = self
+            .player_snapshot
+            .as_ref()
+            .map(|(_, snap)| snap.iter().map(|i| i.hash).collect());
+        let to_clear = auto_clear_anchors_for_clothed_player(
+            &worn_hashes,
+            wearable_count,
+            self.injected_anchor,
+            self.player_damaged,
+            orig_hashes.as_deref(),
+            &KNOWN_ANCHOR_HASHES,
+            &INJECTED_ANCHOR_HASHES,
+        );
+        for h in to_clear {
+            if player_ped.take_off(h).is_ok() {
+                if self.injected_anchor == Some(h) {
+                    self.injected_anchor = None;
+                }
+                viper::log!(
+                    "combat-clothing-damage: auto-cleared leftover anti-reset anchor {h:#010x} ({wearable_count} garments worn)"
+                );
+            }
+        }
+    }
+
     fn tick(state: &Rc<RefCell<State>>, g: &Game<'_>) {
         let now = g.now_ms();
-        let restore_action = {
+        enum DeferredAction {
+            None,
+            AutoRestore,
+            WardrobeRestore,
+            WardrobeClearAnchors,
+        }
+
+        let deferred = {
             let mut st = state.borrow_mut();
             if let Some(prev) = st.last_tick_ms {
                 let gap = now.saturating_sub(prev);
@@ -320,130 +430,179 @@ impl State {
             }
             st.last_player_key = Some(player_key);
 
-            let enabled = st.cfg.auto_restore_on_death_reload;
-            let trigger = st.auto_restore.poll_ready(now, is_alive, enabled);
-            if trigger == RestoreTrigger::ClearOnly {
-                st.clear_player_damage_state(player_key);
-                st.tracked.retain(|&k, _| k == player_key);
-            }
-
-            if trigger == RestoreTrigger::RestoreOutfit {
-                true
-            } else {
-                let Ok(player_pos) = player_ped.position() else {
-                    return;
-                };
-
-                // Single spatial pass: compute position & distance once per ped, cull beyond 120 m.
-                let mut scanned: Vec<ScannedPed<'_>> = Vec::with_capacity(48);
-                for ent in g.entities(EntityKind::Ped) {
-                    let Some(ped) = ent.as_ped() else { continue };
-                    let key = PedKey::of(&ped);
-                    let pos = if key == player_key {
-                        player_pos
-                    } else {
-                        let Ok(p) = ped.position() else { continue };
-                        p
-                    };
-                    let dist = if key == player_key {
-                        0.0
-                    } else {
-                        pos.distance(player_pos)
-                    };
-                    if dist <= MAX_SCAN_DIST_M {
-                        scanned.push(ScannedPed {
-                            ped,
-                            key,
-                            pos,
-                            dist_to_player: dist,
-                        });
-                    }
-                }
-
-                st.update_shot_tracker(&scanned, now);
-                let mut pending_audio: Option<PendingRipAudio> = None;
-
-                if st.cfg.affect_player && is_alive {
-                    let profile = Self::player_profile(&player_ped);
-                    st.process_ped(
-                        g,
-                        &player_ped,
-                        player_key,
-                        player_pos,
-                        0.0,
-                        profile,
-                        now,
-                        &scanned,
-                        &mut pending_audio,
-                    );
-                }
-
-                if st.cfg.affect_npcs {
-                    let max_dist = st.cfg.npc_radius_m as f32;
-                    let mut npc_indices: Vec<(f32, usize)> = scanned
+            // Auto-repair & clear leftover anti-reset anchors when the native Safehouse Wardrobe opens
+            // so GTA VI's "Current outfit can't be saved" / "Restricted ~1~ can't be saved" never hits!
+            let wardrobe_open = is_alive && is_wardrobe_or_shop_open();
+            let has_leftover_anchor = wardrobe_open
+                && (st.injected_anchor.is_some()
+                    || KNOWN_ANCHOR_HASHES
                         .iter()
-                        .enumerate()
-                        .filter(|(_, s)| s.key != player_key && s.dist_to_player <= max_dist)
-                        .map(|(i, s)| (s.dist_to_player, i))
-                        .collect();
-                    npc_indices.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    for (_, idx) in npc_indices.into_iter().take(MAX_TRACKED_NPCS) {
-                        let s = scanned[idx];
+                        .any(|&h| player_ped.is_wearing(h).unwrap_or(false)));
+            let wardrobe_enabled = st.cfg.auto_repair_on_wardrobe_open;
+            let player_damaged = st.player_damaged;
+            let has_snapshot = st.player_snapshot.is_some();
+            let wardrobe_action = st.wardrobe_repair.poll(
+                now,
+                wardrobe_open,
+                wardrobe_enabled,
+                player_damaged,
+                has_snapshot,
+                has_leftover_anchor,
+            );
+            if wardrobe_action == WardrobeAction::RestoreAndClear {
+                DeferredAction::WardrobeRestore
+            } else if wardrobe_action == WardrobeAction::ClearAnchorsOnly {
+                DeferredAction::WardrobeClearAnchors
+            } else {
+                // Auto-clear leftover injected anchors whenever normal clothes return after combat.
+                if is_alive && !wardrobe_open {
+                    st.sweep_leftover_anchors(g, &player_ped, now);
+                }
+
+                let enabled = st.cfg.auto_restore_on_death_reload;
+                let trigger = st.auto_restore.poll_ready(now, is_alive, enabled);
+                if trigger == RestoreTrigger::ClearOnly {
+                    st.clear_player_damage_state(player_key);
+                    st.tracked.retain(|&k, _| k == player_key);
+                }
+
+                if trigger == RestoreTrigger::RestoreOutfit {
+                    DeferredAction::AutoRestore
+                } else {
+                    let Ok(player_pos) = player_ped.position() else {
+                        return;
+                    };
+
+                    // Single spatial pass: compute position & distance once per ped, cull beyond 120 m.
+                    let mut scanned: Vec<ScannedPed<'_>> = Vec::with_capacity(48);
+                    for ent in g.entities(EntityKind::Ped) {
+                        let Some(ped) = ent.as_ped() else { continue };
+                        let key = PedKey::of(&ped);
+                        let pos = if key == player_key {
+                            player_pos
+                        } else {
+                            let Ok(p) = ped.position() else { continue };
+                            p
+                        };
+                        let dist = if key == player_key {
+                            0.0
+                        } else {
+                            pos.distance(player_pos)
+                        };
+                        if dist <= MAX_SCAN_DIST_M {
+                            scanned.push(ScannedPed {
+                                ped,
+                                key,
+                                pos,
+                                dist_to_player: dist,
+                            });
+                        }
+                    }
+
+                    st.update_shot_tracker(&scanned, now);
+                    let mut pending_audio: Option<PendingRipAudio> = None;
+
+                    if st.cfg.affect_player && is_alive && !wardrobe_open {
+                        let profile = Self::player_profile(&player_ped);
                         st.process_ped(
                             g,
-                            &s.ped,
-                            s.key,
-                            s.pos,
-                            s.dist_to_player,
-                            TargetProfile::Npc,
+                            &player_ped,
+                            player_key,
+                            player_pos,
+                            0.0,
+                            profile,
                             now,
                             &scanned,
                             &mut pending_audio,
                         );
                     }
-                }
 
-                if let Some(audio) = pending_audio {
-                    if st.audio_arbiter.accept(now, audio) {
-                        let gains = if audio.is_player {
-                            SpatialGains::CENTER_FULL
-                        } else {
-                            let cam = g.rendered_camera();
-                            let listener = if cam.position.is_finite() {
-                                let fwd = viper::camera::direction(cam.rotation);
-                                AudioListener::from_pos_and_forward(cam.position, fwd)
-                            } else {
-                                let fwd = player_ped
-                                    .heading()
-                                    .ok()
-                                    .map(viper_rt::math::forward)
-                                    .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-                                AudioListener::from_pos_and_forward(player_pos, fwd)
-                            };
-                            compute_spatial_gains(
-                                listener,
-                                audio.source_pos,
-                                audio.dist_m,
-                                st.cfg.npc_sfx_range_m,
-                                st.cfg.npc_sfx_3d,
-                            )
-                        };
-                        if gains.audible {
-                            sfx::play_rip_stereo(audio.cue, gains);
+                    if st.cfg.affect_npcs {
+                        let max_dist = st.cfg.npc_radius_m as f32;
+                        let mut npc_indices: Vec<(f32, usize)> = scanned
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| s.key != player_key && s.dist_to_player <= max_dist)
+                            .map(|(i, s)| (s.dist_to_player, i))
+                            .collect();
+                        npc_indices.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        for (_, idx) in npc_indices.into_iter().take(MAX_TRACKED_NPCS) {
+                            let s = scanned[idx];
+                            st.process_ped(
+                                g,
+                                &s.ped,
+                                s.key,
+                                s.pos,
+                                s.dist_to_player,
+                                TargetProfile::Npc,
+                                now,
+                                &scanned,
+                                &mut pending_audio,
+                            );
                         }
                     }
-                }
 
-                st.tracked
-                    .retain(|&k, t| k == player_key || now.saturating_sub(t.last_seen_ms) < 15_000);
-                st.shot_tracker
-                    .retain(|_, &mut (_, seen)| now.saturating_sub(seen) < 15_000);
-                false
+                    if let Some(audio) = pending_audio {
+                        if st.audio_arbiter.accept(now, audio) {
+                            let gains = if audio.is_player {
+                                SpatialGains::CENTER_FULL
+                            } else {
+                                let cam = g.rendered_camera();
+                                let listener = if cam.position.is_finite() {
+                                    let fwd = viper::camera::direction(cam.rotation);
+                                    AudioListener::from_pos_and_forward(cam.position, fwd)
+                                } else {
+                                    let fwd = player_ped
+                                        .heading()
+                                        .ok()
+                                        .map(viper_rt::math::forward)
+                                        .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+                                    AudioListener::from_pos_and_forward(player_pos, fwd)
+                                };
+                                compute_spatial_gains(
+                                    listener,
+                                    audio.source_pos,
+                                    audio.dist_m,
+                                    st.cfg.npc_sfx_range_m,
+                                    st.cfg.npc_sfx_3d,
+                                )
+                            };
+                            if gains.audible {
+                                sfx::play_rip_stereo(audio.cue, gains);
+                            }
+                        }
+                    }
+
+                    st.tracked
+                        .retain(|&k, t| k == player_key || now.saturating_sub(t.last_seen_ms) < 15_000);
+                    st.shot_tracker
+                        .retain(|_, &mut (_, seen)| now.saturating_sub(seen) < 15_000);
+                    DeferredAction::None
+                }
             }
         };
 
-        if restore_action {
-            let _ = State::restore_player_outfit(state, g, true);
+        match deferred {
+            DeferredAction::None => {}
+            DeferredAction::AutoRestore => {
+                let _ = State::repair_outfit_and_clear_anchors(state, g, true, "Combat clothing auto-restored!");
+            }
+            DeferredAction::WardrobeRestore => {
+                let _ = State::repair_outfit_and_clear_anchors(
+                    state,
+                    g,
+                    true,
+                    "Wardrobe opened: combat outfit repaired & anchor cleared!",
+                );
+            }
+            DeferredAction::WardrobeClearAnchors => {
+                let _ = State::repair_outfit_and_clear_anchors(
+                    state,
+                    g,
+                    true,
+                    "Wardrobe opened: cleared leftover anchor for saving!",
+                );
+            }
         }
     }
 
@@ -657,6 +816,7 @@ impl State {
                 let mut unhide_hashes: Vec<u32> = Vec::new();
                 let mut add_items: Vec<(Item, Item)> = Vec::new();
                 let mut applying_npc_anatomy = false;
+                let mut injecting_player_anchor: Option<u32> = None;
 
                 if is_player {
                     if needs_anti_reset_anchor(
@@ -666,6 +826,7 @@ impl State {
                     ) {
                         if let Some(anchor) = resident_anchor_for(profile) {
                             add_items.push((anchor, anchor));
+                            injecting_player_anchor = Some(anchor.hash);
                         }
                     }
                 } else if self.cfg.npc_anatomical_details {
@@ -724,6 +885,9 @@ impl State {
                     ) {
                         Some(true) => {
                             anatomy_applied = applying_npc_anatomy;
+                            if let Some(anchor_hash) = injecting_player_anchor {
+                                self.injected_anchor = Some(anchor_hash);
+                            }
                             true
                         }
                         _ => ped.take_off(piece.hash).is_ok(),
@@ -854,21 +1018,40 @@ impl State {
         classify_hit_multi(false, false, delta, &attackers)
     }
 
-    fn restore_player_outfit(
+    /// Restores the pre-combat pristine outfit snapshot if damaged AND strips any leftover
+    /// unowned anti-reset anchor (`0xBD78_0BCC`, `0x71FA_0D78`, `0x3C0C_BB33`, `0x82F4_0164`,
+    /// `0x2416_B112`) even if the player already changed clothes after combat — ensuring
+    /// native Safehouse Wardrobe saving always succeeds cleanly.
+    fn repair_outfit_and_clear_anchors(
         state: &Rc<RefCell<State>>,
         g: &Game<'_>,
         silent_if_none: bool,
+        success_msg: &'static str,
     ) -> Result<()> {
         let player = g.player()?;
         let ped: Ped<'_> = *player;
         let key = PedKey::of(&ped);
         let cur_model = ped.entity().model().ok();
 
-        let orig_items = {
+        // Collect all currently worn anti-reset anchor hashes so we can strip any leftovers
+        // even when no combat snapshot exists (e.g. player changed clothes after combat).
+        let worn_anchors: Vec<u32> = if let Ok(cur_outfit) = Outfit::of(g, &ped) {
+            let cur_hashes: Vec<u32> = cur_outfit.items(g).into_iter().map(|i| i.hash).collect();
+            cur_outfit.release(g);
+            collect_worn_anchors(&cur_hashes, &KNOWN_ANCHOR_HASHES)
+        } else {
+            KNOWN_ANCHOR_HASHES
+                .iter()
+                .copied()
+                .filter(|&h| ped.is_wearing(h).unwrap_or(false))
+                .collect()
+        };
+
+        let (orig_items, injected) = {
             let mut st = state.borrow_mut();
             if st.restoring {
                 if !silent_if_none {
-                    let _ = g.notify("Outfit restore already in progress...");
+                    let _ = g.notify("Outfit repair already in progress...");
                 }
                 return Ok(());
             }
@@ -886,15 +1069,48 @@ impl State {
                 }
             });
             st.player_damaged = false;
-            from_track.or(from_snapshot)
+            let inj = st.injected_anchor.take();
+            (from_track.or(from_snapshot), inj)
         };
 
-        let Some(items) = orig_items else {
-            if !silent_if_none {
-                let _ = g.notify("Outfit is already intact.");
+        // Always strip any currently worn leftover anti-reset anchors immediately.
+        let mut stripped_anchors = 0usize;
+        for &h in &worn_anchors {
+            if ped.take_off(h).is_ok() {
+                stripped_anchors += 1;
+            }
+        }
+        if stripped_anchors > 0 {
+            viper::log!(
+                "combat-clothing-damage: cleared {} leftover anti-reset anchor(s) ({:?})",
+                stripped_anchors,
+                worn_anchors,
+            );
+        }
+
+        let Some(raw_items) = orig_items else {
+            if stripped_anchors > 0 {
+                let notify_auto = state.borrow().cfg.notify_removal;
+                if !silent_if_none || notify_auto {
+                    let _ = g.notify(if silent_if_none {
+                        success_msg
+                    } else {
+                        "Cleared leftover anchor — Wardrobe saving is ready!"
+                    });
+                }
+            } else if !silent_if_none {
+                let _ = g.notify("Outfit is already intact (no leftover anchors).");
             }
             return Ok(());
         };
+
+        // Never re-inject our anti-reset anchor or Lucia's restricted story anklet into a restored outfit.
+        let items: Vec<Item> = raw_items
+            .into_iter()
+            .filter(|it| {
+                Some(it.hash) != injected && !INJECTED_ANCHOR_HASHES.contains(&it.hash)
+            })
+            .collect();
 
         {
             let mut st = state.borrow_mut();
@@ -931,16 +1147,12 @@ impl State {
             match result {
                 Ok(()) => {
                     if !silent_if_none || notify_auto {
-                        let _ = g.notify(if silent_if_none {
-                            "Combat clothing auto-restored!"
-                        } else {
-                            "Outfit restored!"
-                        });
+                        let _ = g.notify(success_msg);
                     }
                 }
                 Err(e) => {
                     if !silent_if_none {
-                        let _ = g.notify(&format!("Could not restore outfit: {e}"));
+                        let _ = g.notify(&format!("Could not repair outfit: {e}"));
                     }
                 }
             }
@@ -1030,11 +1242,13 @@ impl SharedMenu {
             Row::toggle("Auto-Restore on Death / Reload", c.auto_restore_on_death_reload)
                 .description("Automatically restore clothing after death/respawn or save reload."),
             Row::toggle("Anti-Reset Anchor Protection", c.anti_reset_anchor)
-                .description("Keeps a tiny unobtrusive anchor when bare so armor/hat/mask never resets outfit."),
+                .description("Keeps a tiny unobtrusive anchor when bare so armor/hat/mask never resets outfit (auto-cleared when clothes return)."),
+            Row::toggle("Auto-Repair on Wardrobe Open", c.auto_repair_on_wardrobe_open)
+                .description("Automatically repair combat damage & strip leftover anchors when opening Safehouse Wardrobe so saving succeeds."),
             Row::toggle("NPC Anatomical Details (Beta)", c.npc_anatomical_details)
                 .description("Opt-in: equips skin-tone-matched native body details on stripped adult NPCs."),
-            Row::action("Restore Player Outfit")
-                .description("Restore any clothing removed during combat."),
+            Row::action("Repair Outfit & Clear Anchor (Fix Wardrobe Save)")
+                .description("Restores pre-combat outfit if damaged and strips any leftover anti-reset anchor so Wardrobe saving succeeds."),
         ]
     }
 
@@ -1201,7 +1415,8 @@ impl MenuHandler for SharedMenu {
                     19 => st.cfg.npc_sfx_3d = on,
                     20 => st.cfg.auto_restore_on_death_reload = on,
                     21 => st.cfg.anti_reset_anchor = on,
-                    22 => st.cfg.npc_anatomical_details = on,
+                    22 => st.cfg.auto_repair_on_wardrobe_open = on,
+                    23 => st.cfg.npc_anatomical_details = on,
                     _ => return Ok(()),
                 }
                 st.save_config(g);
@@ -1277,8 +1492,13 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                23 => {
-                    State::restore_player_outfit(&self.0, g, false)?;
+                24 => {
+                    State::repair_outfit_and_clear_anchors(
+                        &self.0,
+                        g,
+                        false,
+                        "Outfit repaired & anchor cleared — Wardrobe saving is ready!",
+                    )?;
                 }
                 _ => {}
             },
@@ -1450,6 +1670,9 @@ fn load_config(m: &mut Mod) -> Config {
     }
     if let Some(b) = m.setting_bool("anti_reset_anchor") {
         cfg.anti_reset_anchor = b;
+    }
+    if let Some(b) = m.setting_bool("auto_repair_on_wardrobe_open") {
+        cfg.auto_repair_on_wardrobe_open = b;
     }
     if let Some(b) = m.setting_bool("npc_anatomical_details") {
         cfg.npc_anatomical_details = b;
@@ -1649,10 +1872,15 @@ fn register(m: &mut Mod) {
     // Standardized Mod Menu action (auto-assigned F5-F12 in Key Bindings).
     m.mod_menu(SharedMenu(state.clone()));
 
-    // Unbound hotkey action for restoring the player's outfit.
+    // Unbound hotkey action for repairing the player's outfit & clearing leftover anchors.
     let st_restore = state.clone();
     m.unbound_action("restore_outfit", move |g| {
-        State::restore_player_outfit(&st_restore, g, false)
+        State::repair_outfit_and_clear_anchors(
+            &st_restore,
+            g,
+            false,
+            "Outfit repaired & anchor cleared — Wardrobe saving is ready!",
+        )
     });
 
     // Death / respawn / reload observer for Auto-Restore on Death / Reload.
@@ -1686,6 +1914,8 @@ fn register(m: &mut Mod) {
             s.logged_refusals.clear();
             s.audio_arbiter.reset();
             s.auto_restore.reset();
+            s.wardrobe_repair.reset();
+            s.injected_anchor = None;
         }
         Ok(())
     });
