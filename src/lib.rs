@@ -14,6 +14,7 @@ extern crate alloc;
 mod catalog;
 mod config;
 mod sfx;
+mod skin_tone;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -23,7 +24,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 #[cfg(not(test))]
-use viper::appearance::APPLY_TIMEOUT_MS;
+use viper::appearance::{ModelOutfit, APPLY_TIMEOUT_MS};
 use viper::appearance::{Item, Outfit};
 use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
@@ -32,11 +33,15 @@ use viper::ScriptHandle;
 use viper::{DeathState, EntityKind, Flow, Game, Mod, Model, Ped, Result, TaskKind, Vec3};
 
 #[cfg(not(test))]
-use crate::catalog::USUAL_VARIANT;
 use crate::catalog::{
-    allow_items_batched, ensure_set_group_published, is_known_anchor_hash,
+    ensure_bare_lower_tag_allowed, is_bare_lower_tagged, GROUP_FEMALE_4TONE, GROUP_MALE_4TONE,
+    GROUP_MALE_ALT, MODEL_FEMALE_4TONE, MODEL_MALE_4TONE, USUAL_VARIANT,
+};
+use crate::catalog::{
+    allow_items_batched, areola_for_nipples, ensure_set_group_published, is_known_anchor_hash,
     is_wardrobe_or_shop_open, ped_adult_gender_of, plan_npc_anatomy, resident_anchor_for,
-    BodyCoverage, ClothingIndex, INJECTED_ANCHOR_HASHES, KNOWN_ANCHOR_HASHES,
+    AnatomyAdd, BodyCoverage, ClothingIndex, ToneSource, INJECTED_ANCHOR_HASHES,
+    KNOWN_ANCHOR_HASHES,
 };
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
@@ -128,6 +133,133 @@ impl PedTrack {
     }
 }
 
+/// Delay after a fallback strip before retrying exact skin-tone upgrade once the set group
+/// finishes streaming in the background.
+const TONE_UPGRADE_FIRST_MS: u64 = 1000;
+const TONE_UPGRADE_RETRY_MS: u64 = 1200;
+const TONE_UPGRADE_MAX_RETRIES: u8 = 5;
+
+/// Tracks an adult NPC who temporarily received a guaranteed-resident base piece (Lucia/Jason)
+/// while their skin-tone set group (`0x90E5_D421` / `0x3333_5AD2`) was still streaming, so we
+/// automatically swap it to their exact skin-tone-matched piece(s) ~1 s later.
+#[derive(Clone, Debug)]
+struct PendingToneUpgrade {
+    replacements: Vec<(u32, AnatomyAdd)>,
+    tone_label: Option<(&'static str, ToneSource)>,
+    next_try_ms: u64,
+    retries_left: u8,
+}
+
+impl PendingToneUpgrade {
+    fn new(
+        replacements: Vec<(u32, AnatomyAdd)>,
+        tone_label: Option<(&'static str, ToneSource)>,
+        now: u64,
+    ) -> Self {
+        Self {
+            replacements,
+            tone_label,
+            next_try_ms: now.saturating_add(TONE_UPGRADE_FIRST_MS),
+            retries_left: TONE_UPGRADE_MAX_RETRIES,
+        }
+    }
+
+    fn merge(&mut self, more: Vec<(u32, AnatomyAdd)>, tone_label: Option<(&'static str, ToneSource)>, now: u64) {
+        for (fb, slot) in more {
+            if let Some(existing) = self.replacements.iter_mut().find(|(h, _)| *h == fb) {
+                existing.1 = slot;
+            } else {
+                self.replacements.push((fb, slot));
+            }
+        }
+        if self.tone_label.is_none() {
+            self.tone_label = tone_label;
+        }
+        self.retries_left = TONE_UPGRADE_MAX_RETRIES;
+        self.next_try_ms = self.next_try_ms.min(now.saturating_add(TONE_UPGRADE_FIRST_MS));
+    }
+}
+
+/// Result of attempting to add one [`AnatomyAdd`] slot via a caller-provided `try_add` closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlotAddOutcome {
+    accepted: Option<Item>,
+    areola_added: Option<Item>,
+    used_fallback: bool,
+}
+
+/// Pure candidate-resolution logic for [`AnatomyAdd`]:
+/// 1. Tries each `preferred` skin-tone-matched candidate in priority order.
+/// 2. If a `preferred` candidate succeeds and `attach_areola && !ped_has_areola`, attaches its
+///    matching `SLOT_AREOLAS` (`0x0458_B227`) piece.
+/// 3. Only if EVERY `preferred` candidate is refused does it fall back to `fallback`, setting
+///    `used_fallback = true` whenever `preferred` was non-empty (triggering a deferred upgrade).
+fn resolve_anatomy_slot_add<F>(
+    slot: &AnatomyAdd,
+    present_hashes: &mut BTreeSet<u32>,
+    areola_variant: u32,
+    mut try_add: F,
+) -> SlotAddOutcome
+where
+    F: FnMut(Item) -> bool,
+{
+    if present_hashes.contains(&slot.fallback.hash)
+        || slot.preferred.iter().any(|p| present_hashes.contains(&p.hash))
+    {
+        return SlotAddOutcome {
+            accepted: None,
+            areola_added: None,
+            used_fallback: false,
+        };
+    }
+
+    for &pref in &slot.preferred {
+        if try_add(pref) {
+            present_hashes.insert(pref.hash);
+            let mut areola_added = None;
+            if slot.attach_areola && !slot.ped_has_areola {
+                if let Some(areola_hash) = areola_for_nipples(pref.hash) {
+                    if !present_hashes.contains(&areola_hash) {
+                        let areola_item = Item {
+                            hash: areola_hash,
+                            variant: areola_variant,
+                        };
+                        if try_add(areola_item) {
+                            present_hashes.insert(areola_hash);
+                            areola_added = Some(areola_item);
+                        }
+                    }
+                }
+            }
+            return SlotAddOutcome {
+                accepted: Some(pref),
+                areola_added,
+                used_fallback: false,
+            };
+        }
+    }
+
+    if try_add(slot.fallback) {
+        present_hashes.insert(slot.fallback.hash);
+        return SlotAddOutcome {
+            accepted: Some(slot.fallback),
+            areola_added: None,
+            used_fallback: !slot.preferred.is_empty(),
+        };
+    }
+
+    SlotAddOutcome {
+        accepted: None,
+        areola_added: None,
+        used_fallback: false,
+    }
+}
+
+struct StripApplyResult {
+    deferred_upgrades: Vec<(u32, AnatomyAdd)>,
+    added_hashes: Vec<u32>,
+}
+
 struct State {
     cfg: Config,
     catalog: ClothingIndex,
@@ -158,6 +290,10 @@ struct State {
     allowed_items: BTreeSet<(u32, u32)>,
     /// Outfit set groups already requested asynchronously via `OutfitRecord_Request`.
     requested_set_groups: BTreeSet<u32>,
+    /// Whether the core 4-tone female (`0x90E5_D421`) & male (`0x3333_5AD2`) packs were preloaded.
+    tone_packs_preloaded: bool,
+    /// NPCs awaiting automatic upgrade from temporary base fallback to exact skin-tone pieces.
+    pending_tone_upgrades: BTreeMap<PedKey, PendingToneUpgrade>,
     /// Piece hashes already logged as refused (prevents `viper.log` spam).
     logged_refusals: BTreeSet<u32>,
     /// Cross-tick audio arbiter (prevents distant NPC fray from cutting off a tear-off).
@@ -187,6 +323,8 @@ impl State {
             npc_anatomy_total: 0,
             allowed_items: BTreeSet::new(),
             requested_set_groups: BTreeSet::new(),
+            tone_packs_preloaded: false,
+            pending_tone_upgrades: BTreeMap::new(),
             logged_refusals: BTreeSet::new(),
             audio_arbiter: AudioArbiter::default(),
             auto_restore: AutoRestoreMachine::default(),
@@ -194,6 +332,97 @@ impl State {
             restoring: false,
         }
     }
+
+    /// Proactively requests the core 4-tone female (`0x90E5_D421`) & male (`0x3333_5AD2`) outfit
+    /// set groups + owner model default outfits ONCE when `affect_npcs && npc_anatomical_details`
+    /// is active so skin-tone-matched pieces are already resident before the very first NPC strip!
+    #[cfg(not(test))]
+    fn ensure_tone_packs_preloaded(&mut self, g: &Game<'_>) {
+        if self.tone_packs_preloaded || !self.cfg.affect_npcs || !self.cfg.npc_anatomical_details {
+            return;
+        }
+        self.tone_packs_preloaded = true;
+        let _ = ensure_set_group_published(GROUP_FEMALE_4TONE, &mut self.requested_set_groups);
+        let _ = ensure_set_group_published(GROUP_MALE_4TONE, &mut self.requested_set_groups);
+        let _ = ensure_set_group_published(GROUP_MALE_ALT, &mut self.requested_set_groups);
+        let _ = ModelOutfit::default_for(g, Model::from_hash(MODEL_FEMALE_4TONE));
+        let _ = ModelOutfit::default_for(g, Model::from_hash(MODEL_MALE_4TONE));
+        viper::log!(
+            "combat-clothing-damage: preloaded core 4-tone female ({GROUP_FEMALE_4TONE:#010x}) & male ({GROUP_MALE_4TONE:#010x}) NPC anatomy packs"
+        );
+    }
+
+    #[cfg(test)]
+    fn ensure_tone_packs_preloaded(&mut self, _g: &Game<'_>) {}
+
+    /// Automatically upgrades stripped NPCs that temporarily received a Lucia/Jason base fallback
+    /// once their skin-tone set group finishes streaming (~1-2 s later).
+    #[cfg(not(test))]
+    fn process_pending_tone_upgrades(&mut self, g: &Game<'_>, scanned: &[ScannedPed<'_>], now: u64) {
+        if self.pending_tone_upgrades.is_empty() || !self.cfg.npc_anatomical_details {
+            return;
+        }
+        let due_keys: Vec<PedKey> = self
+            .pending_tone_upgrades
+            .iter()
+            .filter(|(_, u)| now >= u.next_try_ms)
+            .map(|(&k, _)| k)
+            .take(2)
+            .collect();
+
+        for key in due_keys {
+            let Some(sp) = scanned.iter().find(|s| s.key == key).copied() else {
+                continue;
+            };
+            let Some(mut upg) = self.pending_tone_upgrades.remove(&key) else {
+                continue;
+            };
+            if sp.ped.death_state().ok() != Some(DeathState::Alive) {
+                continue;
+            }
+            for (_, slot) in &upg.replacements {
+                if let Some(grp) = slot.set_group {
+                    let _ = ensure_set_group_published(grp, &mut self.requested_set_groups);
+                }
+            }
+            let Ok(cur_outfit) = Outfit::of(g, &sp.ped) else {
+                continue;
+            };
+            let cur_items = cur_outfit.items(g);
+            cur_outfit.release(g);
+
+            // Keep only slots whose temporary fallback piece is still worn.
+            upg.replacements
+                .retain(|(fb_hash, _)| cur_items.iter().any(|it| it.hash == *fb_hash));
+            if upg.replacements.is_empty() {
+                continue;
+            }
+
+            let upgraded_slots = apply_tone_upgrade(
+                g,
+                &sp.ped,
+                &cur_items,
+                &upg.replacements,
+                &mut self.allowed_items,
+            );
+            if upgraded_slots > 0 {
+                if let Some((label, src)) = upg.tone_label {
+                    viper::log!(
+                        "combat-clothing-damage: upgraded NPC anatomy to exact skin tone {label}({}) ({upgraded_slots} slot(s))",
+                        src.label(),
+                    );
+                }
+            }
+            if upgraded_slots < upg.replacements.len() && upg.retries_left > 1 {
+                upg.retries_left -= 1;
+                upg.next_try_ms = now.saturating_add(TONE_UPGRADE_RETRY_MS);
+                self.pending_tone_upgrades.insert(key, upg);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn process_pending_tone_upgrades(&mut self, _g: &Game<'_>, _scanned: &[ScannedPed<'_>], _now: u64) {}
 
     fn player_profile(ped: &Ped<'_>) -> TargetProfile {
         match ped.entity().model().ok() {
@@ -518,6 +747,8 @@ impl State {
                     }
 
                     if st.cfg.affect_npcs {
+                        st.ensure_tone_packs_preloaded(g);
+                        st.process_pending_tone_upgrades(g, &scanned, now);
                         let max_dist = st.cfg.npc_radius_m as f32;
                         let mut npc_indices: Vec<(f32, usize)> = scanned
                             .iter()
@@ -573,9 +804,15 @@ impl State {
                         }
                     }
 
-                    st.tracked
+                    let st_mut = &mut *st;
+                    st_mut
+                        .tracked
                         .retain(|&k, t| k == player_key || now.saturating_sub(t.last_seen_ms) < 15_000);
-                    st.shot_tracker
+                    st_mut
+                        .pending_tone_upgrades
+                        .retain(|k, _| st_mut.tracked.contains_key(k));
+                    st_mut
+                        .shot_tracker
                         .retain(|_, &mut (_, seen)| now.saturating_sub(seen) < 15_000);
                     DeferredAction::None
                 }
@@ -814,8 +1051,9 @@ impl State {
             }
             HitOutcome::Removed(piece) => {
                 let mut unhide_hashes: Vec<u32> = Vec::new();
-                let mut add_items: Vec<(Item, Item)> = Vec::new();
+                let mut add_items: Vec<AnatomyAdd> = Vec::new();
                 let mut applying_npc_anatomy = false;
+                let mut detected_tone: Option<(&'static str, ToneSource)> = None;
                 let mut injecting_player_anchor: Option<u32> = None;
 
                 if is_player {
@@ -825,7 +1063,7 @@ impl State {
                         already_has_anchor,
                     ) {
                         if let Some(anchor) = resident_anchor_for(profile) {
-                            add_items.push((anchor, anchor));
+                            add_items.push(AnatomyAdd::fixed(anchor));
                             injecting_player_anchor = Some(anchor.hash);
                         }
                     }
@@ -858,12 +1096,12 @@ impl State {
                                     remaining_cov,
                                     &remaining_items,
                                     &self.catalog.anatomical,
-                                    &mut self.rng,
                                     |group| ensure_set_group_published(group, requested_groups),
                                 );
                                 if !plan.is_empty() {
                                     unhide_hashes = plan.unhide_hashes;
                                     add_items = plan.add_items;
+                                    detected_tone = plan.detected_tone;
                                     applying_npc_anatomy = true;
                                 }
                             }
@@ -872,6 +1110,8 @@ impl State {
                 }
 
                 let mut anatomy_applied = false;
+                let mut added_hashes: Vec<u32> = Vec::new();
+                let mut queued_upgrade = false;
                 let stripped_ok = if !unhide_hashes.is_empty() || !add_items.is_empty() {
                     match apply_strip_with_items(
                         g,
@@ -883,14 +1123,33 @@ impl State {
                         &mut self.allowed_items,
                         &mut self.logged_refusals,
                     ) {
-                        Some(true) => {
+                        Some(res) => {
                             anatomy_applied = applying_npc_anatomy;
+                            added_hashes = res.added_hashes;
+                            if !res.deferred_upgrades.is_empty() {
+                                queued_upgrade = true;
+                                match self.pending_tone_upgrades.get_mut(&key) {
+                                    Some(existing) => {
+                                        existing.merge(res.deferred_upgrades, detected_tone, now)
+                                    }
+                                    None => {
+                                        self.pending_tone_upgrades.insert(
+                                            key,
+                                            PendingToneUpgrade::new(
+                                                res.deferred_upgrades,
+                                                detected_tone,
+                                                now,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                             if let Some(anchor_hash) = injecting_player_anchor {
                                 self.injected_anchor = Some(anchor_hash);
                             }
                             true
                         }
-                        _ => ped.take_off(piece.hash).is_ok(),
+                        None => ped.take_off(piece.hash).is_ok(),
                     }
                 } else {
                     ped.take_off(piece.hash).is_ok()
@@ -926,15 +1185,23 @@ impl State {
                         }
                         if self.npc_strips_total == 1
                             || self.npc_strips_total % 10 == 0
-                            || (anatomy_applied && self.npc_anatomy_total == 1)
+                            || (anatomy_applied
+                                && (self.npc_anatomy_total <= 5 || self.npc_anatomy_total % 10 == 0))
                         {
+                            let tone_str = match detected_tone {
+                                Some((lbl, src)) => format!("{lbl}({})", src.label()),
+                                None => String::from("default"),
+                            };
                             viper::log!(
-                                "combat-clothing-damage: stripped NPC {} ({:#010x}) via {} (strips: {}, anatomy: {})",
+                                "combat-clothing-damage: stripped NPC {} ({:#010x}) via {} (strips: {}, anatomy: {}, tone: {}, added: {:08X?}{})",
                                 piece.slot.short_label(),
                                 piece.hash,
                                 category.label(),
                                 self.npc_strips_total,
                                 self.npc_anatomy_total,
+                                tone_str,
+                                added_hashes,
+                                if queued_upgrade { ", upgrade queued" } else { "" },
                             );
                         }
                     }
@@ -1708,15 +1975,16 @@ fn apply_outfit_request_id(id: [u64; 2], ped: ScriptHandle) -> bool {
 }
 
 /// Applies `(current_items - remove_hash)` with any `unhide_hashes` switched to `USUAL_VARIANT`
-/// and each `(preferred, fallback)` item attached atomically via RAGE9's direct outfit-request
+/// and each [`AnatomyAdd`] slot resolved in priority order (exact skin-tone candidate ->
+/// matching `SLOT_AREOLAS` -> guaranteed-resident fallback) via RAGE9's direct outfit-request
 /// path (same pattern as Appearance Menu `fast.rs` & Outfit Tools `shared.rs`):
-/// - Batch-whitelists story/nude-tagged items via `ALLOW` under `OUTFIT_LOCK` before `outfit.add`
-///   so adult anatomical pieces and NPC items are never silently refused.
-/// - Falls back immediately to the guaranteed-resident base item if a preferred candidate is
-///   refused by `OUTFIT_ADD_ITEM`.
-/// - Uses ONE script `Outfit` handle (instead of `Outfit::apply`'s 2-slot copy + `wears_exactly`
-///   loop which times out on NPCs), applying synchronously when resident or as soon as loaded,
-///   then releasing cleanly after `OUTFIT_FREE_MS`.
+/// - Unconditionally enables `BARE_LOWER_TAG` (`0xE70F_1EC0_5867_9A99`) under `OUTFIT_LOCK`
+///   whenever any ambient lower-body tone piece is included (protects against other mods turning
+///   the content tag off between scenes!), plus batch-whitelists any unseen items via `ALLOW`.
+/// - Falls back immediately to the guaranteed-resident base item if every preferred candidate is
+///   refused by `OUTFIT_ADD_ITEM` (recording the slot in `deferred_upgrades` so it upgrades once
+///   its set group finishes streaming).
+/// - Uses ONE script `Outfit` handle, releasing cleanly after `OUTFIT_FREE_MS`.
 #[cfg(not(test))]
 #[allow(clippy::too_many_arguments)]
 fn apply_strip_with_items(
@@ -1725,14 +1993,16 @@ fn apply_strip_with_items(
     current_items: &[Item],
     remove_hash: u32,
     unhide_hashes: &[u32],
-    add_items: &[(Item, Item)],
+    add_items: &[AnatomyAdd],
     allowed_cache: &mut BTreeSet<(u32, u32)>,
     logged_refusals: &mut BTreeSet<u32>,
-) -> Option<bool> {
+) -> Option<StripApplyResult> {
     let ped_handle = ped.entity().handle().ok()?;
 
-    // Collect all items we intend to add so we whitelist any story/nude-gated ones in ONE lock.
-    let mut to_allow: Vec<Item> = Vec::with_capacity(current_items.len() + add_items.len() * 2);
+    // Collect all unseen items to whitelist via `NEEDS` -> `ALLOW`, AND detect if any ambient
+    // lower-body tone piece requires `BARE_LOWER_TAG` (`0xE70F_1EC0_5867_9A99`).
+    let mut to_allow: Vec<Item> = Vec::with_capacity(current_items.len() + add_items.len() * 4);
+    let mut needs_bare_lower_tag = false;
     for &it in current_items {
         if it.hash == remove_hash {
             continue;
@@ -1745,20 +2015,47 @@ fn apply_strip_with_items(
         } else {
             it
         };
+        if is_bare_lower_tagged(eff.hash) {
+            needs_bare_lower_tag = true;
+        }
         if allowed_cache.insert((eff.hash, eff.variant)) {
             to_allow.push(eff);
         }
     }
-    for &(pref, fb) in add_items {
-        if allowed_cache.insert((pref.hash, pref.variant)) {
-            to_allow.push(pref);
+    for slot in add_items {
+        for &pref in &slot.preferred {
+            if is_bare_lower_tagged(pref.hash) {
+                needs_bare_lower_tag = true;
+            }
+            if allowed_cache.insert((pref.hash, pref.variant)) {
+                to_allow.push(pref);
+            }
+            if slot.attach_areola && !slot.ped_has_areola {
+                if let Some(areola) = areola_for_nipples(pref.hash) {
+                    let a = Item {
+                        hash: areola,
+                        variant: USUAL_VARIANT,
+                    };
+                    if allowed_cache.insert((a.hash, a.variant)) {
+                        to_allow.push(a);
+                    }
+                }
+            }
         }
-        if pref != fb && allowed_cache.insert((fb.hash, fb.variant)) {
-            to_allow.push(fb);
+        if is_bare_lower_tagged(slot.fallback.hash) {
+            needs_bare_lower_tag = true;
+        }
+        if allowed_cache.insert((slot.fallback.hash, slot.fallback.variant)) {
+            to_allow.push(slot.fallback);
         }
     }
     if !to_allow.is_empty() {
         let _ = allow_items_batched(&to_allow);
+    }
+    if needs_bare_lower_tag {
+        // Always ensure `BARE_LOWER_TAG` is active right now even if `allowed_cache` already
+        // saw these hashes earlier (Modmee / Hot CofVIe turn the tag back off between scenes!).
+        let _ = ensure_bare_lower_tag_allowed();
     }
 
     let outfit = Outfit::new(g).ok()?;
@@ -1783,24 +2080,42 @@ fn apply_strip_with_items(
         }
     }
 
-    for &(pref, fb) in add_items {
-        if present_hashes.contains(&pref.hash) || present_hashes.contains(&fb.hash) {
-            continue;
-        }
-        if outfit.add(g, pref).is_ok() {
+    let mut deferred_upgrades: Vec<(u32, AnatomyAdd)> = Vec::new();
+    let mut added_hashes: Vec<u32> = Vec::new();
+    for slot in add_items {
+        let outcome = resolve_anatomy_slot_add(slot, &mut present_hashes, USUAL_VARIANT, |cand| {
+            outfit.add(g, cand).is_ok()
+        });
+        if let Some(acc) = outcome.accepted {
             added += 1;
-            present_hashes.insert(pref.hash);
-        } else if pref != fb && outfit.add(g, fb).is_ok() {
-            added += 1;
-            present_hashes.insert(fb.hash);
-        } else if logged_refusals.insert(pref.hash) {
-            viper::log!(
-                "combat-clothing-damage: refused piece {:08X}:{:08X} (fallback {:08X}:{:08X})",
-                pref.hash,
-                pref.variant,
-                fb.hash,
-                fb.variant,
-            );
+            added_hashes.push(acc.hash);
+            if let Some(ar) = outcome.areola_added {
+                added += 1;
+                added_hashes.push(ar.hash);
+            }
+            if outcome.used_fallback {
+                deferred_upgrades.push((acc.hash, slot.clone()));
+                if let Some(&first_pref) = slot.preferred.first() {
+                    if logged_refusals.insert(first_pref.hash) {
+                        viper::log!(
+                            "combat-clothing-damage: skin-tone piece {:08X}:{:08X} not ready yet -> temporary fallback {:08X} (upgrade queued)",
+                            first_pref.hash,
+                            first_pref.variant,
+                            acc.hash,
+                        );
+                    }
+                }
+            }
+        } else if let Some(&first_pref) = slot.preferred.first() {
+            if logged_refusals.insert(first_pref.hash) {
+                viper::log!(
+                    "combat-clothing-damage: refused piece {:08X}:{:08X} (fallback {:08X}:{:08X})",
+                    first_pref.hash,
+                    first_pref.variant,
+                    slot.fallback.hash,
+                    slot.fallback.variant,
+                );
+            }
         }
     }
 
@@ -1824,7 +2139,10 @@ fn apply_strip_with_items(
                 outfit.release(g);
                 Ok(())
             });
-            return Some(true);
+            return Some(StripApplyResult {
+                deferred_upgrades,
+                added_hashes,
+            });
         }
         outfit.release(g);
         return None;
@@ -1847,7 +2165,145 @@ fn apply_strip_with_items(
             Ok(())
         },
     );
-    Some(true)
+    Some(StripApplyResult {
+        deferred_upgrades,
+        added_hashes,
+    })
+}
+
+/// Atomically swaps temporary Lucia/Jason fallback piece(s) on a stripped NPC to their exact
+/// skin-tone-matched preferred piece(s) (+ matching `SLOT_AREOLAS`!) once the set group has
+/// published. Returns the number of slots upgraded (0 = still streaming; outfit NOT submitted).
+#[cfg(not(test))]
+fn apply_tone_upgrade(
+    g: &Game<'_>,
+    ped: &Ped<'_>,
+    current_items: &[Item],
+    replacements: &[(u32, AnatomyAdd)],
+    allowed_cache: &mut BTreeSet<(u32, u32)>,
+) -> usize {
+    let Ok(ped_handle) = ped.entity().handle() else {
+        return 0;
+    };
+    let mut to_allow: Vec<Item> = Vec::new();
+    let mut needs_bare_lower = false;
+    for (_, slot) in replacements {
+        for &pref in &slot.preferred {
+            if is_bare_lower_tagged(pref.hash) {
+                needs_bare_lower = true;
+            }
+            if allowed_cache.insert((pref.hash, pref.variant)) {
+                to_allow.push(pref);
+            }
+            if slot.attach_areola && !slot.ped_has_areola {
+                if let Some(areola) = areola_for_nipples(pref.hash) {
+                    let a = Item {
+                        hash: areola,
+                        variant: USUAL_VARIANT,
+                    };
+                    if allowed_cache.insert((a.hash, a.variant)) {
+                        to_allow.push(a);
+                    }
+                }
+            }
+        }
+    }
+    if !to_allow.is_empty() {
+        let _ = allow_items_batched(&to_allow);
+    }
+    if needs_bare_lower {
+        let _ = ensure_bare_lower_tag_allowed();
+    }
+
+    let Ok(outfit) = Outfit::new(g) else {
+        return 0;
+    };
+    let mut present_hashes: BTreeSet<u32> = BTreeSet::new();
+    let mut upgraded_slots = 0usize;
+
+    // First, try adding the exact skin-tone preferred piece(s) ONLY — if none succeed yet,
+    // abort cleanly without touching the ped!
+    let mut replaced_fallbacks: BTreeSet<u32> = BTreeSet::new();
+    for (fb_hash, slot) in replacements {
+        let mut accepted_pref = None;
+        for &pref in &slot.preferred {
+            if outfit.add(g, pref).is_ok() {
+                present_hashes.insert(pref.hash);
+                accepted_pref = Some(pref);
+                break;
+            }
+        }
+        if let Some(pref) = accepted_pref {
+            upgraded_slots += 1;
+            replaced_fallbacks.insert(*fb_hash);
+            if slot.attach_areola && !slot.ped_has_areola {
+                if let Some(areola_hash) = areola_for_nipples(pref.hash) {
+                    if !current_items.iter().any(|it| it.hash == areola_hash)
+                        && !present_hashes.contains(&areola_hash)
+                    {
+                        let a = Item {
+                            hash: areola_hash,
+                            variant: USUAL_VARIANT,
+                        };
+                        if outfit.add(g, a).is_ok() {
+                            present_hashes.insert(areola_hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if upgraded_slots == 0 {
+        outfit.release(g);
+        return 0;
+    }
+
+    // Re-add every other currently worn item EXCEPT the temporary fallback hashes we just upgraded.
+    for &it in current_items {
+        if replaced_fallbacks.contains(&it.hash) || present_hashes.contains(&it.hash) {
+            continue;
+        }
+        if outfit.add(g, it).is_ok() {
+            present_hashes.insert(it.hash);
+        }
+    }
+
+    // SAFETY: inside VIper's hook with an `Outfit` handle we own.
+    if !unsafe { viper_rt::engine::outfit_request(outfit.handle()) } {
+        outfit.release(g);
+        return 0;
+    }
+    let req_id = outfit_request_id(outfit);
+    if outfit_request_is_loaded(req_id) {
+        if g.ped_from_handle(ped_handle).is_some() && apply_outfit_request_id(req_id, ped_handle) {
+            g.after(OUTFIT_FREE_MS, move |g| {
+                outfit.release(g);
+                Ok(())
+            });
+            return upgraded_slots;
+        }
+        outfit.release(g);
+        return 0;
+    }
+    g.when(
+        APPLY_TIMEOUT_MS,
+        move |_| outfit_request_is_loaded(req_id),
+        move |g, loaded| {
+            if loaded && g.ped_from_handle(ped_handle).is_some() {
+                if apply_outfit_request_id(req_id, ped_handle) {
+                    g.after(OUTFIT_FREE_MS, move |g| {
+                        outfit.release(g);
+                        Ok(())
+                    });
+                    return Ok(());
+                }
+            }
+            outfit.release(g);
+            Ok(())
+        },
+    );
+    upgraded_slots
 }
 
 #[cfg(test)]
@@ -1858,10 +2314,10 @@ fn apply_strip_with_items(
     _current_items: &[Item],
     _remove_hash: u32,
     _unhide_hashes: &[u32],
-    _add_items: &[(Item, Item)],
+    _add_items: &[AnatomyAdd],
     _allowed_cache: &mut BTreeSet<(u32, u32)>,
     _logged_refusals: &mut BTreeSet<u32>,
-) -> Option<bool> {
+) -> Option<StripApplyResult> {
     None
 }
 
@@ -1911,6 +2367,8 @@ fn register(m: &mut Mod) {
             s.shot_tracker.clear();
             s.allowed_items.clear();
             s.requested_set_groups.clear();
+            s.tone_packs_preloaded = false;
+            s.pending_tone_upgrades.clear();
             s.logged_refusals.clear();
             s.audio_arbiter.reset();
             s.auto_restore.reset();
@@ -1964,4 +2422,100 @@ fn lookup_weapon_group_hash(weapon_hash: u32) -> Option<u32> {
     }
     let group = unsafe { rd::<u32>(data + g::WEAPON_DATA_GROUP) };
     (group != 0).then_some(group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{BASE_FEMALE_GENITALS, BASE_FEMALE_NIPPLES, GROUP_FEMALE_4TONE, USUAL_VARIANT};
+
+    #[test]
+    fn anatomy_slot_resolution_attaches_matching_areola_and_queues_upgrade_on_refusal() {
+        // 1. Deep-brown female nipples accepted -> also attaches matching Deep Brown areola (`0xB3AC_D627`),
+        //    with `used_fallback == false`!
+        let slot = AnatomyAdd {
+            preferred: alloc::vec![Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }],
+            fallback: BASE_FEMALE_NIPPLES,
+            attach_areola: true,
+            ped_has_areola: false,
+            set_group: Some(GROUP_FEMALE_4TONE),
+        };
+        let mut present = BTreeSet::new();
+        let out = resolve_anatomy_slot_add(&slot, &mut present, USUAL_VARIANT, |_| true);
+        assert_eq!(out.accepted, Some(Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }));
+        assert_eq!(out.areola_added, Some(Item { hash: 0xB3AC_D627, variant: USUAL_VARIANT }));
+        assert!(!out.used_fallback);
+
+        // 2. If ped already wears an areola, skips attaching a duplicate areola.
+        let slot_has_areola = AnatomyAdd { ped_has_areola: true, ..slot.clone() };
+        let mut present2 = BTreeSet::new();
+        let out2 = resolve_anatomy_slot_add(&slot_has_areola, &mut present2, USUAL_VARIANT, |_| true);
+        assert_eq!(out2.accepted, Some(Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }));
+        assert_eq!(out2.areola_added, None);
+
+        // 3. When preferred piece is still streaming (refused), falls back cleanly to Lucia base
+        //    AND marks `used_fallback == true` so deferred upgrade runs once published!
+        let mut present3 = BTreeSet::new();
+        let out3 = resolve_anatomy_slot_add(&slot, &mut present3, USUAL_VARIANT, |it| {
+            it.hash == BASE_FEMALE_NIPPLES.hash
+        });
+        assert_eq!(out3.accepted, Some(BASE_FEMALE_NIPPLES));
+        assert_eq!(out3.areola_added, None);
+        assert!(out3.used_fallback);
+
+        // 4. Pale/Vicki (`0xC4F3_ABEA`) refused -> automatically tries secondary LightCaucasian
+        //    (`0x768F_20FB`) + LightCaucasian areola (`0x5B0D_65BE`) BEFORE falling back to Lucia!
+        let pale_slot = AnatomyAdd {
+            preferred: alloc::vec![
+                Item { hash: 0xC4F3_ABEA, variant: USUAL_VARIANT },
+                Item { hash: 0x768F_20FB, variant: USUAL_VARIANT },
+            ],
+            fallback: BASE_FEMALE_NIPPLES,
+            attach_areola: true,
+            ped_has_areola: false,
+            set_group: Some(0x13EE_48C8),
+        };
+        let mut present4 = BTreeSet::new();
+        let out4 = resolve_anatomy_slot_add(&pale_slot, &mut present4, USUAL_VARIANT, |it| {
+            it.hash != 0xC4F3_ABEA
+        });
+        assert_eq!(out4.accepted, Some(Item { hash: 0x768F_20FB, variant: USUAL_VARIANT }));
+        assert_eq!(out4.areola_added, Some(Item { hash: 0x5B0D_65BE, variant: USUAL_VARIANT }));
+        assert!(!out4.used_fallback);
+    }
+
+    #[test]
+    fn pending_tone_upgrade_merges_chest_and_lower_slots_cleanly() {
+        let nip_slot = AnatomyAdd {
+            preferred: alloc::vec![Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }],
+            fallback: BASE_FEMALE_NIPPLES,
+            attach_areola: true,
+            ped_has_areola: false,
+            set_group: Some(GROUP_FEMALE_4TONE),
+        };
+        let gen_slot = AnatomyAdd {
+            preferred: alloc::vec![Item { hash: 0xCDA1_A082, variant: USUAL_VARIANT }],
+            fallback: BASE_FEMALE_GENITALS,
+            attach_areola: false,
+            ped_has_areola: false,
+            set_group: Some(GROUP_FEMALE_4TONE),
+        };
+
+        let mut upg = PendingToneUpgrade::new(
+            alloc::vec![(BASE_FEMALE_NIPPLES.hash, nip_slot)],
+            Some(("DeepBrown", ToneSource::Head)),
+            10_000,
+        );
+        assert_eq!(upg.next_try_ms, 10_000 + TONE_UPGRADE_FIRST_MS);
+        assert_eq!(upg.retries_left, TONE_UPGRADE_MAX_RETRIES);
+
+        upg.retries_left = 2;
+        upg.merge(
+            alloc::vec![(BASE_FEMALE_GENITALS.hash, gen_slot)],
+            Some(("DeepBrown", ToneSource::BodyLower)),
+            10_500,
+        );
+        assert_eq!(upg.replacements.len(), 2);
+        assert_eq!(upg.retries_left, TONE_UPGRADE_MAX_RETRIES);
+    }
 }

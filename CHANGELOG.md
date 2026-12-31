@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.1-beta.5
+
+- Fixed **NPC Anatomical Details (Beta)** skin-tone matching so stripped adult female and male NPCs reliably match their real skin tone instead of falling back to Lucia/Jason's tone or a random tone:
+  - **Unified 1,548-entry skin-tone table** (`src/skin_tone.rs`): covers all verified `bodylowers` (150), `bodyuppers` (156), and `head` (1,241) hashes across GTA VI `1.0.2.1` (5 female tiers: `LightCaucasian`, `DeepBrown`, `OliveLatina`, `FairAsian`, `PaleVicki`; 4 male tiers: `MalePale`, `MaleLightMed`, `MaleTanOlive`, `MaleDeepBrown`) with zone-specific priority (`bodyuppers -> bodylowers -> head` for chest, `bodylowers -> bodyuppers -> head` for lower) and deterministic base fallback (never rolling a random wrong tone from the pool).
+  - **Proven 4-tone set-group mapping + proactive multi-set preloading**: fixed `set_group_for_piece` to target the verified 4-tone female pack (`0x90E5_D421` / `a_f_y_aa_nudist_nude_mixed_mid_00`) and 4-tone male pack (`0x3333_5AD2` / `a_m_o_aa_nudisthippie_nude_mixed_mid_00`), upgraded `ensure_set_group_published` to request ALL distinct outfit sets of each group (up to 16 sets so every skin tone variant publishes instead of only set #0), and proactively preloads both packs (plus `ModelOutfit::default_for`) once when `affect_npcs && npc_anatomical_details` is enabled.
+  - **Explicit `BARE_LOWER_TAG` (`0xE70F_1EC0_5867_9A99`) whitelisting before every ambient genital insert**: unconditionally enables RAGE9's bare-lower content tag under `OUTFIT_LOCK` whenever attaching any non-Lucia female vulva or non-Jason male penis tone (so `OUTFIT_ADD_ITEM` never refuses skin-tone genitals even if another mod such as Modmee or Hot CofVIe switched the tag off between scenes).
+  - **Matching ambient female `SLOT_AREOLAS` (`0x0458_B227`)**: automatically attaches the matching tone areola (`0x5B0D_65BE` Light, `0xB3AC_D627` Deep Brown, `0x7998_A2D4` Olive/Fair, `0xB6EB_5CA8` Pale/Vicki) alongside accepted ambient female nipples when the ped doesn't already wear one.
+  - **Automatic deferred tone upgrade (`PendingToneUpgrade`)**: if an NPC is stripped before the 4-tone pack finishes streaming and temporarily receives a base fallback piece, automatically swaps it to their exact skin-tone-matched anatomy (+ matching areola) ~1 s later once published.
+
 ## v0.2.1-beta.4
 
 - Fixed native Safehouse Wardrobe `"Current outfit can't be saved"` / `"Restricted ~1~ can't be saved"` errors caused by leftover unowned anti-reset anchors (`0x71FA_0D78` Lucia's restricted story prison anklet, `0xBD78_0BCC` Jason's bangle, `0x3C0C_BB33`, `0x82F4_0164`, `0x2416_B112`) or torn combat outfits:

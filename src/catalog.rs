@@ -11,7 +11,18 @@ use alloc::vec::Vec;
 
 use viper::appearance::Item;
 
-use crate::config::{ClothingSlot, Rng, TargetProfile};
+use crate::config::{ClothingSlot, TargetProfile};
+#[cfg(not(test))]
+pub use crate::skin_tone::{
+    BARE_LOWER_TAG, GROUP_MALE_4TONE, GROUP_MALE_ALT, MODEL_FEMALE_4TONE, MODEL_MALE_4TONE,
+};
+#[cfg(test)]
+pub use crate::skin_tone::{GROUP_MALE_4TONE, GROUP_MALE_ALT};
+pub use crate::skin_tone::{
+    areola_for_nipples, detect_female_skin_tone, detect_male_skin_tone, is_bare_lower_tagged,
+    set_group_for_piece, MaleSkinTone, ToneSource, GROUP_FEMALE_4TONE, KNOWN_AREOLA_HASHES,
+    MALE_PENIS_ALT_VARIANT,
+};
 
 /// GTA VI's standard base variant hash (`USUAL_VARIANT` in Appearance Menu).
 pub const USUAL_VARIANT: u32 = 0x44E2_1C90;
@@ -43,229 +54,46 @@ const KNOWN_FEMALE_NIPPLE_HASHES: [u32; 6] = [
 ];
 
 /// Known native adult genital hashes (always recognized as existing genitals, including all
-/// `BY_LOWER` fr1/mr1 skin-tone sets + base Lucia/Jason pieces).
-const KNOWN_GENITAL_HASHES: [u32; 14] = [
+/// ambient `fr1` female lower layers + all 5 `mr1` male penis tones + Lucia/Jason base pieces).
+const KNOWN_GENITAL_HASHES: [u32; 34] = [
     0x5BA5_864B, // Lucia / fr1 base vulva
-    0x1EE1_EFB2, // Mandy / light vulva
-    0x0D0F_4C0D, // Vicki vulva
-    0x2DD2_4E78, // Light fr1 vulva A
-    0x3072_4411, // Light fr1 vulva B
-    0xD292_A2E0, // Olive fr1 vulva A
-    0xE915_F978, // Olive fr1 vulva B
-    0xCDA1_A082, // Deep brown fr1 vulva A
-    0xC845_2B46, // Deep brown fr1 vulva B
-    0xF4E0_C036, // Fair fr1 vulva
+    0x1EE1_EFB2, // Light / Caucasian vulva A (0x90E5_D421)
+    0x2DD2_4E78, // Light / Caucasian vulva B (0x90E5_D421)
+    0x3072_4411, // Light fr1 vulva C
+    0x23A5_A359, // Light fr1 vulva D
+    0x4916_B136, // Light fr1 vulva E
+    0x8501_1F05, // Light fr1 vulva F
+    0x65F9_AF47, // Light fr1 vulva G
+    0x1FC6_D0F8, // Light fr1 vulva H
+    0x4F8D_8B9F, // Light fr1 vulva I
+    0x692A_EB3F, // Light fr1 vulva J
+    0x8407_A71F, // Light fr1 vulva K
+    0xE1C5_99B3, // Light fr1 vulva L
+    0xF5C7_C79E, // Light fr1 vulva M
+    0x0D0F_4C0D, // Pale / Vicki vulva
+    0x2B55_A578, // Olive / Latina vulva A (0x90E5_D421)
+    0xD292_A2E0, // Olive / Latina vulva B
+    0x879F_F23D, // Olive / Latina vulva C
+    0x6C3F_B0D3, // Olive / Latina vulva D
+    0xD187_453A, // Olive / Latina vulva E
+    0xE915_F978, // Olive / Latina vulva F
+    0xD339_AC66, // Olive / Latina vulva G
+    0xCDA1_A082, // Deep brown / Black vulva A (0x90E5_D421)
+    0xC845_2B46, // Deep brown / Black vulva B
+    0xE427_873B, // Deep brown / Black vulva C
+    0x0BA2_7B3E, // Deep brown / Black vulva D
+    0xD522_4500, // Deep brown / Black vulva E
+    0xF92B_5650, // Deep brown / Black vulva F
+    0xF4E0_C036, // Fair / Asian vulva A (0x90E5_D421)
+    0x4B78_FC1D, // Fair / Asian vulva B
     0x7D49_E472, // Jason / mr1 base penis
-    0xF0B4_20A0, // mr1 penis tone A
-    0x1D30_F999, // mr1 penis tone B
-    0x557E_EA34, // mr1 penis tone C
+    0x0E67_5C06, // mr1 penis Pale (0x3333_5AD2)
+    0xF0B4_20A0, // mr1 penis Light-Med (0x3333_5AD2)
+    0x1D30_F999, // mr1 penis Tan/Olive (0x3333_5AD2)
 ];
 
-/// Skin-tone-matched native adult anatomy pieces corresponding to a worn `bodylowers` hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SkinToneAnatomy {
-    pub is_female: bool,
-    pub genitals: u32,
-    pub nipples: Option<u32>,
-}
-
-/// Returns the outfit set group hash that publishes `piece_hash` into RAGE9's live catalog
-/// (required before `OUTFIT_ADD_ITEM` will accept non-base ambient anatomy pieces).
-pub const fn set_group_for_piece(piece_hash: u32) -> Option<u32> {
-    match piece_hash {
-        0x0D0F_4C0D => Some(0x0FA8_550E),
-        0x1D30_F999 | 0x557E_EA34 => Some(0x69C2_7D50),
-        0x1E03_60B1 | 0x42D6_759A | 0xF4E0_C036 => Some(0x90E5_D421),
-        0x2DD2_4E78 | 0xCDA1_A082 | 0xD292_A2E0 => Some(0x972A_6409),
-        0x3072_4411 | 0xC845_2B46 | 0xE915_F978 => Some(0x6142_8A5A),
-        0x768F_20FB => Some(0x7789_38C0),
-        0xC132_81A0 => Some(0x9C3D_B918),
-        0xC4F3_ABEA => Some(0x13EE_48C8),
-        0xF0B4_20A0 => Some(0x3333_5AD2),
-        _ => None,
-    }
-}
-
-/// Maps a worn `bodylowers` piece hash (136 verified `fr1`/`mr1` body-lower hashes) to its
-/// exact skin-tone-matched adult anatomy set (8 `fr1` female tones + 3 `mr1` male tones).
-pub const fn skin_tone_for_body_lower(body_lower_hash: u32) -> Option<SkinToneAnatomy> {
-    match body_lower_hash {
-        // --- FR1 female tone sets (8 groups) ---
-        0x2D33_8191
-        | 0xA113_7023
-        | 0x0855_75A3
-        | 0xCD13_A1A6
-        | 0x6E4A_125F
-        | 0x6C6B_7602
-        | 0xE6CF_1BA8
-        | 0x2C75_5322
-        | 0x6017_0E12
-        | 0xC5D3_9B36
-        | 0x5FE6_0723 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0x2DD2_4E78,
-            nipples: Some(0x768F_20FB),
-        }),
-        0x26ED_03A6 | 0xF31D_3444 | 0xD8D2_4ECA | 0xFF8E_3BFA => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0x3072_4411,
-            nipples: Some(0x768F_20FB),
-        }),
-        0x322B_75C7 | 0x4B89_1809 | 0x117E_020C | 0x9173_3798 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0x0D0F_4C0D,
-            nipples: Some(0xC4F3_ABEA),
-        }),
-        0x06BE_D6F8
-        | 0x09A9_D095
-        | 0x88EB_74E6
-        | 0x9AF1_8562
-        | 0x31A2_CFA7
-        | 0x899E_A17F
-        | 0x0182_B7AA
-        | 0x45D0_60FD
-        | 0xFE39_B611 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0xD292_A2E0,
-            nipples: Some(0xC132_81A0),
-        }),
-        0x5B38_22D1 | 0xE85B_5EFB | 0xE1B5_98C9 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0xE915_F978,
-            nipples: Some(0xC132_81A0),
-        }),
-        0x19C2_5032
-        | 0x19CC_4248
-        | 0x3634_ACA6
-        | 0xB50C_EF8A
-        | 0xB225_55BA
-        | 0x0F82_E799
-        | 0x54B2_3226
-        | 0xC517_BF66
-        | 0xA620_11E6
-        | 0x8FAC_31B1
-        | 0x0250_6232
-        | 0xAA9B_62E4
-        | 0x073A_8C85 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0xCDA1_A082,
-            nipples: Some(0x42D6_759A),
-        }),
-        0x6A1D_45A7 | 0x05F4_4112 | 0x0EE9_6377 | 0x5AD9_0258 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0xC845_2B46,
-            nipples: Some(0x42D6_759A),
-        }),
-        0xAB91_7C53
-        | 0xD1F6_9B2D
-        | 0xABEA_F1C0
-        | 0x634A_1FAF
-        | 0xEFCB_58C4
-        | 0x31AC_978D
-        | 0x3F88_50ED
-        | 0x7205_6928
-        | 0xD128_7440
-        | 0x4B8B_68F3
-        | 0x5F6A_7308
-        | 0x6012_4542
-        | 0x3A8A_6095 => Some(SkinToneAnatomy {
-            is_female: true,
-            genitals: 0xF4E0_C036,
-            nipples: Some(0x1E03_60B1),
-        }),
-
-        // --- MR1 male tone sets (3 groups) ---
-        0x952F_57C7
-        | 0x115C_9349
-        | 0x2199_DBD1
-        | 0x53A7_5C53
-        | 0x6326_FDCB
-        | 0xCAD0_79D6
-        | 0x4F23_E598
-        | 0xC916_1533
-        | 0x1FEC_0AF4
-        | 0x0002_8212
-        | 0xB825_39B7
-        | 0xB812_545A
-        | 0xB471_EBF7
-        | 0xEBA0_1E6E
-        | 0x1528_47E3
-        | 0xC1AD_5152
-        | 0x6A6C_6808
-        | 0xB959_73CF
-        | 0x7E44_5D8C
-        | 0x56E7_FF6F
-        | 0x11B6_B925
-        | 0x0FC7_487D
-        | 0xB3F7_4CF7
-        | 0xFC5E_3FDA
-        | 0xD865_F7F2 => Some(SkinToneAnatomy {
-            is_female: false,
-            genitals: 0xF0B4_20A0,
-            nipples: None,
-        }),
-        0x0EAF_AD52
-        | 0xD2D3_1D4A
-        | 0x5666_82C8
-        | 0xC148_FEF2
-        | 0x49BE_C1E7
-        | 0x692A_A56E
-        | 0x844A_CB15
-        | 0x32B4_FA79
-        | 0x2EF5_9E4F
-        | 0x849B_790D
-        | 0x3737_C189
-        | 0x9695_6FAA
-        | 0x0576_1FFC
-        | 0x74B2_EBCC
-        | 0x7D87_D261
-        | 0x983E_F93C
-        | 0x2C4E_AA09
-        | 0xFCD4_35C5
-        | 0xA081_6E1C
-        | 0x7014_5642
-        | 0x1E03_5C9A
-        | 0x895E_5845
-        | 0x777B_FB28
-        | 0x733F_FE41
-        | 0x6170_5AA2
-        | 0x0BCD_B82F
-        | 0x200D_85A5
-        | 0xE92D_39F4 => Some(SkinToneAnatomy {
-            is_female: false,
-            genitals: 0x1D30_F999,
-            nipples: None,
-        }),
-        0xB54C_5B99
-        | 0x316C_C30D
-        | 0x1B56_A917
-        | 0x8AB7_C48B
-        | 0x7011_7F90
-        | 0x3AD5_98A9
-        | 0xDFD9_CE6F
-        | 0xE256_A63C
-        | 0x3C5B_19A3
-        | 0x66E3_AE8A
-        | 0xEA15_E940
-        | 0x5547_97BD
-        | 0xD62A_E4A6
-        | 0x6834_C5BA
-        | 0x2B6D_A9B3
-        | 0xCF7D_5C3D
-        | 0x3289_B83D
-        | 0x6A18_F72F
-        | 0x0D0F_FBAE
-        | 0xC9EF_A29B
-        | 0x48EF_0DCD
-        | 0x8BBC_73E1 => Some(SkinToneAnatomy {
-            is_female: false,
-            genitals: 0x557E_EA34,
-            nipples: None,
-        }),
-
-        _ => None,
-    }
-}
+/// Deep brown male penis hash (`0x3333_5AD2`), also recognized as an existing genital.
+const MALE_DEEP_BROWN_GENITALS: u32 = 0x557E_EA34;
 
 /// Comparison result between a live game function prologue and expected 1.0.2.1 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,6 +564,7 @@ impl AnatomicalPool {
         for &h in &KNOWN_GENITAL_HASHES {
             self.genital_hashes.insert(h);
         }
+        self.genital_hashes.insert(MALE_DEEP_BROWN_GENITALS);
         if !self.female_nipples.iter().any(|i| i.hash == BASE_FEMALE_NIPPLES.hash) {
             self.female_nipples.insert(0, BASE_FEMALE_NIPPLES);
         }
@@ -748,14 +577,50 @@ impl AnatomicalPool {
     }
 }
 
+/// One anatomical slot addition with ordered skin-tone-matched candidates (tried first via
+/// `OUTFIT_ADD_ITEM`), a guaranteed-resident fallback item, optional matching areola
+/// (`SLOT_AREOLAS` `0x0458_B227`), and the set group needed for deferred tone upgrades if the
+/// set group was still streaming on the first strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnatomyAdd {
+    /// Exact skin-tone-matched candidates in priority order (e.g. primary, close-tone alt,
+    /// or `MALE_PENIS_ALT_VARIANT` `0x339E_BDBA` for males). Tried BEFORE `fallback`.
+    pub preferred: Vec<Item>,
+    /// Guaranteed-resident 1.0.2.1 base fallback (`BASE_FEMALE_NIPPLES`, `BASE_FEMALE_GENITALS`,
+    /// or `BASE_MALE_GENITALS`), used only when every `preferred` candidate is refused by RAGE9.
+    pub fallback: Item,
+    /// When `true` and a `preferred` ambient female nipple succeeds, also attach its matching
+    /// `SLOT_AREOLAS` (`0x0458_B227`) piece (unless `ped_has_areola` is already true).
+    pub attach_areola: bool,
+    /// Whether the ped already wears one of `KNOWN_AREOLA_HASHES`.
+    pub ped_has_areola: bool,
+    /// Primary outfit set group owning `preferred[0]` (used to trigger/poll deferred upgrades).
+    pub set_group: Option<u32>,
+}
+
+impl AnatomyAdd {
+    /// Convenience constructor for a single fixed item (e.g. player anti-reset anchor).
+    pub fn fixed(item: Item) -> Self {
+        Self {
+            preferred: Vec::new(),
+            fallback: item,
+            attach_areola: false,
+            ped_has_areola: false,
+            set_group: None,
+        }
+    }
+}
+
 /// Planned anatomical adjustments for a newly stripped adult NPC.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnatomyPlan {
     /// Already-worn anatomical piece hashes currently hidden with `0` or `DETAIL_HIDE_STYLE`
     /// (`0x6E40_CCF6`) that should be switched to `USUAL_VARIANT` (`0x44E2_1C90`).
     pub unhide_hashes: Vec<u32>,
-    /// New anatomical items to attach as `(preferred, guaranteed_fallback)` pairs.
-    pub add_items: Vec<(Item, Item)>,
+    /// New anatomical slots to attach (ordered skin-tone candidates + guaranteed fallback).
+    pub add_items: Vec<AnatomyAdd>,
+    /// Human-readable detected skin tone & body-part source (for compact diagnostic logging).
+    pub detected_tone: Option<(&'static str, ToneSource)>,
 }
 
 impl AnatomyPlan {
@@ -768,24 +633,23 @@ impl AnatomyPlan {
 /// stripped from an adult NPC, leaving `remaining_items` (with aggregate `remaining_cov`).
 ///
 /// - Only acts on regions that just became bare (`removed_cov && !remaining_cov`).
-/// - Inspects `remaining_items` for a worn `bodylowers` hash in `skin_tone_for_body_lower`
-///   to select exact skin-tone-matched nipples & genitals across all 8 `fr1` + 3 `mr1` sets.
-/// - Queries `ensure_group_ready(group)` for any piece requiring an outfit set group; when a
-///   set group is already published, uses the exact skin-matched piece (still paired with the
-///   guaranteed-resident base fallback in case `outfit.add` refuses e.g. `0x0D0F_4C0D`); when
-///   a group is still streaming asynchronously, fires its background request via the callback
-///   and immediately falls back to the guaranteed-resident piece so there is zero stall.
-/// - Handles single-region strips (shirt, bra, pants, undies, jacket-only) AND multi-region
-///   full-body strips (dress, bodysuit, jumpsuit, swimsuit, lingerie) in one atomic plan.
-/// - Unhides already-worn anatomical pieces carrying `0` or `DETAIL_HIDE_STYLE` (`0x6E40_CCF6`).
+/// - Classifies the NPC's exact skin tone from ALL worn `bodylowers`, `bodyuppers`, and `head`
+///   hashes (1,548 verified GTA VI 1.0.2.1 entries) with zone-specific priority
+///   (`bodyuppers -> bodylowers -> head` for chest, `bodylowers -> bodyuppers -> head` for lower).
+/// - Always requests any needed skin-tone set group asynchronously via `request_group(group)`
+///   AND always emits the exact skin-tone-matched piece(s) in `preferred` (so `outfit.add`
+///   immediately succeeds whenever RAGE9 has published the piece, even if `IsPublished` lags).
+/// - If a skin-tone piece is still streaming and refused by `outfit.add`, the caller falls back
+///   to `fallback` (`BASE_FEMALE_NIPPLES` / `BASE_FEMALE_GENITALS` / `BASE_MALE_GENITALS`)
+///   and queues an automatic deferred tone upgrade once the group finishes streaming!
+/// - NEVER picks a random mismatched skin tone from the pool when a ped isn't in the table.
 pub fn plan_npc_anatomy<F>(
     is_female: bool,
     removed_cov: BodyCoverage,
     remaining_cov: BodyCoverage,
     remaining_items: &[Item],
     pool: &AnatomicalPool,
-    rng: &mut Rng,
-    mut ensure_group_ready: F,
+    mut request_group: F,
 ) -> AnatomyPlan
 where
     F: FnMut(u32) -> bool,
@@ -797,24 +661,11 @@ where
         return plan;
     }
 
-    let matched_tone = remaining_items
+    let ped_has_areola = remaining_items
         .iter()
-        .find_map(|it| skin_tone_for_body_lower(it.hash).filter(|t| t.is_female == is_female));
+        .any(|it| KNOWN_AREOLA_HASHES.contains(&it.hash));
 
-    // Helper: pick skin-tone-matched piece when its set group is published (triggering lazy
-    // background publish if not yet published), else fall back cleanly.
-    let mut resolve_matched = |hash: u32| -> Option<Item> {
-        let ready = match set_group_for_piece(hash) {
-            Some(group) => ensure_group_ready(group),
-            None => true,
-        };
-        ready.then_some(Item {
-            hash,
-            variant: USUAL_VARIANT,
-        })
-    };
-
-    // Female chest exposure -> female nipples (`bodynipples` / `bodynipples2`).
+    // Female chest exposure -> skin-tone-matched female nipples (+ matching areola).
     // Male `bodyuppers` meshes already include native nipples.
     if chest_exposed && is_female {
         let worn_nipple = remaining_items
@@ -826,22 +677,41 @@ where
             }
             Some(_) => {}
             None => {
-                let preferred = matched_tone
-                    .and_then(|t| t.nipples)
-                    .and_then(&mut resolve_matched)
-                    .unwrap_or_else(|| {
-                        if pool.female_nipples.is_empty() {
-                            BASE_FEMALE_NIPPLES
-                        } else {
-                            pool.female_nipples[rng.next_usize(pool.female_nipples.len())]
-                        }
+                let mut preferred = Vec::new();
+                let mut set_group = None;
+                if let Some((tone, src)) = detect_female_skin_tone(remaining_items, true) {
+                    plan.detected_tone = Some((tone.label(), src));
+                    let (primary, secondary) = tone.nipples();
+                    if let Some(g) = set_group_for_piece(primary) {
+                        let _ = request_group(g);
+                        set_group = Some(g);
+                    }
+                    preferred.push(Item {
+                        hash: primary,
+                        variant: USUAL_VARIANT,
                     });
-                plan.add_items.push((preferred, BASE_FEMALE_NIPPLES));
+                    if let Some(sec) = secondary {
+                        if let Some(g2) = set_group_for_piece(sec) {
+                            let _ = request_group(g2);
+                        }
+                        preferred.push(Item {
+                            hash: sec,
+                            variant: USUAL_VARIANT,
+                        });
+                    }
+                }
+                plan.add_items.push(AnatomyAdd {
+                    preferred,
+                    fallback: BASE_FEMALE_NIPPLES,
+                    attach_areola: true,
+                    ped_has_areola,
+                    set_group,
+                });
             }
         }
     }
 
-    // Lower-body exposure -> gender-matched genitals (`bodygenitals2` female / `bodygenitals` male).
+    // Lower-body exposure -> skin-tone-matched genitals (`bodygenitals2` female / `bodygenitals` male).
     if lower_exposed {
         let worn_genital = remaining_items
             .iter()
@@ -852,26 +722,70 @@ where
             }
             Some(_) => {}
             None => {
-                let fallback = if is_female {
-                    BASE_FEMALE_GENITALS
-                } else {
-                    BASE_MALE_GENITALS
-                };
-                let preferred = matched_tone
-                    .and_then(|t| resolve_matched(t.genitals))
-                    .unwrap_or_else(|| {
-                        let list = if is_female {
-                            &pool.female_genitals
-                        } else {
-                            &pool.male_genitals
-                        };
-                        if list.is_empty() {
-                            fallback
-                        } else {
-                            list[rng.next_usize(list.len())]
+                if is_female {
+                    let mut preferred = Vec::new();
+                    let mut set_group = None;
+                    if let Some((tone, src)) = detect_female_skin_tone(remaining_items, false) {
+                        if plan.detected_tone.is_none() {
+                            plan.detected_tone = Some((tone.label(), src));
                         }
+                        let (primary, secondary) = tone.genitals();
+                        if let Some(g) = set_group_for_piece(primary) {
+                            let _ = request_group(g);
+                            set_group = Some(g);
+                        }
+                        preferred.push(Item {
+                            hash: primary,
+                            variant: USUAL_VARIANT,
+                        });
+                        if let Some(sec) = secondary {
+                            if let Some(g2) = set_group_for_piece(sec) {
+                                let _ = request_group(g2);
+                            }
+                            preferred.push(Item {
+                                hash: sec,
+                                variant: USUAL_VARIANT,
+                            });
+                        }
+                    }
+                    plan.add_items.push(AnatomyAdd {
+                        preferred,
+                        fallback: BASE_FEMALE_GENITALS,
+                        attach_areola: false,
+                        ped_has_areola: false,
+                        set_group,
                     });
-                plan.add_items.push((preferred, fallback));
+                } else {
+                    let mut preferred = Vec::new();
+                    let mut set_group = None;
+                    if let Some((tone, src)) = detect_male_skin_tone(remaining_items) {
+                        plan.detected_tone = Some((tone.label(), src));
+                        let hash = tone.genitals();
+                        if let Some(g) = set_group_for_piece(hash) {
+                            let _ = request_group(g);
+                            set_group = Some(g);
+                        }
+                        if matches!(tone, MaleSkinTone::TanOlive | MaleSkinTone::DeepBrown) {
+                            let _ = request_group(GROUP_MALE_ALT);
+                        }
+                        // Try both verified male donor variants (`0x44E2_1C90` and `0x339E_BDBA`).
+                        preferred.push(Item {
+                            hash,
+                            variant: USUAL_VARIANT,
+                        });
+                        preferred.push(Item {
+                            hash,
+                            variant: MALE_PENIS_ALT_VARIANT,
+                        });
+                    }
+                    plan.add_items.push(AnatomyAdd {
+                        preferred,
+                        fallback: BASE_MALE_GENITALS,
+                        attach_areola: false,
+                        ped_has_areola: false,
+                        set_group,
+                    });
+                }
             }
         }
     }
@@ -1032,10 +946,24 @@ pub fn allow_items_batched(_items: &[Item]) -> usize {
     0
 }
 
+/// Explicitly enables RAGE9's `BARE_LOWER_TAG` (`0xE70F_1EC0_5867_9A99`) under `OUTFIT_LOCK`
+/// so ambient non-Lucia female vulvas and non-Jason male penis tones (`0x0E67_5C06`,
+/// `0xF0B4_20A0`, `0x1D30_F999`, `0x557E_EA34`, etc.) are accepted by `OUTFIT_ADD_ITEM` even
+/// if another mod (e.g. Modmee / Hot CofVIe) switched that content tag off earlier.
+#[cfg(not(test))]
+pub fn ensure_bare_lower_tag_allowed() -> bool {
+    game_tables::ensure_bare_lower_tag_allowed()
+}
+
+#[cfg(test)]
+pub fn ensure_bare_lower_tag_allowed() -> bool {
+    true
+}
+
 /// Checks whether outfit set group `group` is published in RAGE9's live catalog.
-/// If not published yet and not yet requested in `requested_groups`, fires a one-shot
-/// non-blocking `OutfitRecord_Request` so the group streams in asynchronously in the
-/// background without stalling the current hit.
+/// If not published yet and not yet requested in `requested_groups`, fires non-blocking
+/// `OutfitRecord_Request` calls across the group's distinct sets (up to 16) so every skin
+/// tone variant in the group streams in asynchronously without stalling the current hit.
 #[cfg(not(test))]
 pub fn ensure_set_group_published(group: u32, requested_groups: &mut BTreeSet<u32>) -> bool {
     game_tables::ensure_set_group_published(group, requested_groups)
@@ -1084,9 +1012,10 @@ mod game_tables {
     use viper_rt::sys;
 
     use super::{
-        body_coverage_for_kind, check_prologue, slot_for_kind, AnatomicalPool, PieceEntry,
-        PrologueMatch, BASE_MALE_GENITALS, DETAIL_HIDE_STYLE, KIND_BODY_GENITALS,
-        KIND_BODY_GENITALS_2, KIND_BODY_NIPPLES, KIND_BODY_NIPPLES_2, USUAL_VARIANT,
+        body_coverage_for_kind, check_prologue, is_bare_lower_tagged, slot_for_kind,
+        AnatomicalPool, PieceEntry, PrologueMatch, BARE_LOWER_TAG, BASE_MALE_GENITALS,
+        DETAIL_HIDE_STYLE, KIND_BODY_GENITALS, KIND_BODY_GENITALS_2, KIND_BODY_NIPPLES,
+        KIND_BODY_NIPPLES_2, USUAL_VARIANT,
     };
 
     const PIECES: u32 = 0x0AB5_66C0;
@@ -1330,6 +1259,32 @@ mod game_tables {
         adult_gender_from_arch(&mut m, arch)
     }
 
+    pub fn ensure_bare_lower_tag_allowed() -> bool {
+        let mut m = Mem::default();
+        let ok = prologue_ok(&mut m, "ALLOW", ALLOW_RVA, &ALLOW_BYTES)
+            && prologue_ok(&mut m, "ENTER", ENTER_RVA, &ENTER_BYTES)
+            && prologue_ok(&mut m, "LEAVE", LEAVE_RVA, &LEAVE_BYTES);
+        if !ok {
+            if !LOGGED_ALLOW_MISMATCH.swap(true, Ordering::Relaxed) {
+                viper::log!(
+                    "combat-clothing-damage: charlock whitelist sites differ on this build; skipping allow()"
+                );
+            }
+            return false;
+        }
+        // SAFETY: prologues of `ALLOW`, `ENTER`, and `LEAVE` verified above (exact or detour).
+        unsafe {
+            let allow: extern "C" fn(u64) = core::mem::transmute(game_addr(ALLOW_RVA));
+            let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(ENTER_RVA));
+            let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(LEAVE_RVA));
+            let lock = game_addr(cmd::OUTFIT_LOCK);
+            enter(lock);
+            allow(BARE_LOWER_TAG);
+            leave(lock);
+        }
+        true
+    }
+
     pub fn allow_items_batched(items: &[Item]) -> usize {
         if items.is_empty() {
             return 0;
@@ -1348,6 +1303,7 @@ mod game_tables {
             return 0;
         }
         let use_has_style = prologue_ok(&mut m, "HAS_STYLE", HAS_STYLE_RVA, &HAS_STYLE_BYTES);
+        let needs_bare_lower = items.iter().any(|i| is_bare_lower_tagged(i.hash));
 
         // SAFETY: prologues of all invoked functions were verified above (exact or standard detour).
         // When `HAS_STYLE` is available, filter lock-free first; then acquire `OUTFIT_LOCK` once.
@@ -1358,12 +1314,12 @@ mod game_tables {
                 items
                     .iter()
                     .copied()
-                    .filter(|i| has_style(0, i.hash, i.variant))
+                    .filter(|i| is_bare_lower_tagged(i.hash) || has_style(0, i.hash, i.variant))
                     .collect()
             } else {
                 items.to_vec()
             };
-            if styled.is_empty() {
+            if styled.is_empty() && !needs_bare_lower {
                 return 0;
             }
             let needs: extern "C" fn(u32, u32, u32) -> usize =
@@ -1373,6 +1329,9 @@ mod game_tables {
             let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(LEAVE_RVA));
             let lock = game_addr(cmd::OUTFIT_LOCK);
             enter(lock);
+            if needs_bare_lower {
+                allow(BARE_LOWER_TAG);
+            }
             for i in &styled {
                 let tag = needs(i.hash, i.variant, 0);
                 let id = if tag == 0 {
@@ -1463,23 +1422,12 @@ mod game_tables {
         }
 
         // SAFETY: `DEFCAT_FIND` and `RECORD_REQUEST` verified above; called on script tick.
+        // Request ALL distinct outfit sets in this group (up to 16) because GTA VI stores the
+        // 4 female tones (`0x90E5_D421`) and 4 male tones (`0x3333_5AD2`) across different sets
+        // of the same owner group — requesting only `sets[0]` leaves other tones unpublished!
         unsafe {
             let def_find: extern "C" fn(u8, u32) -> usize =
                 core::mem::transmute(game_addr(DEFCAT_FIND_RVA));
-            let pick = sets
-                .iter()
-                .find(|&&(_, d)| d != 0 && def_find(0, d) == 0)
-                .unwrap_or(&sets[0])
-                .0;
-            let look = LookId {
-                hash: pick,
-                sub: group,
-                kind: 4,
-                flags: 4,
-                levels: 0,
-                unk: 0xFF,
-            };
-            let mut out = LookId::default();
             let request: extern "C" fn(
                 *mut LookId,
                 *const LookId,
@@ -1488,20 +1436,47 @@ mod game_tables {
                 *const u64,
                 *const u64,
             ) -> *mut LookId = core::mem::transmute(game_addr(RECORD_REQUEST_RVA));
-            request(
-                &mut out,
-                &look,
-                1,
-                ZERO_POS.0.as_ptr(),
-                NO_FUNCTOR.as_ptr(),
-                NO_FUNCTOR.as_ptr(),
-            );
-            if out == look {
+
+            let mut ordered: Vec<u32> = Vec::new();
+            for &(set, def) in &sets {
+                if set != 0 && def != 0 && def_find(0, def) == 0 && !ordered.contains(&set) {
+                    ordered.push(set);
+                }
+            }
+            for &(set, _) in &sets {
+                if set != 0 && !ordered.contains(&set) {
+                    ordered.push(set);
+                }
+            }
+            let mut accepted = 0usize;
+            for &set in ordered.iter().take(16) {
+                let look = LookId {
+                    hash: set,
+                    sub: group,
+                    kind: 4,
+                    flags: 4,
+                    levels: 0,
+                    unk: 0xFF,
+                };
+                let mut out = LookId::default();
+                request(
+                    &mut out,
+                    &look,
+                    1,
+                    ZERO_POS.0.as_ptr(),
+                    NO_FUNCTOR.as_ptr(),
+                    NO_FUNCTOR.as_ptr(),
+                );
+                if out == look {
+                    accepted += 1;
+                }
+            }
+            if accepted > 0 {
                 viper::log!(
-                    "combat-clothing-damage: requested skin-tone set group {:08X} (set {:08X} of {} sets)",
+                    "combat-clothing-damage: requested skin-tone set group {:08X} ({}/{} sets)",
                     group,
-                    pick,
-                    sets.len(),
+                    accepted,
+                    ordered.len(),
                 );
             }
         }
@@ -1890,7 +1865,6 @@ mod tests {
     #[test]
     fn npc_anatomy_plan_handles_bra_dress_pants_male_skin_tone_and_hidden_variants() {
         let pool = AnatomicalPool::with_guaranteed_defaults();
-        let mut rng = Rng::new(99);
 
         // 1. Female shirt stripped while bra remains -> chest still covered, no anatomy yet.
         let plan = plan_npc_anatomy(
@@ -1899,22 +1873,22 @@ mod tests {
             body_coverage_for_kind(KIND_BRAS),
             &[],
             &pool,
-            &mut rng,
             |_| true,
         );
         assert!(plan.is_empty());
 
-        // 2. Female bra stripped with nothing else on chest -> attaches female nipples!
+        // 2. Female bra stripped with unknown body parts -> deterministic base fallback (never random!).
         let plan = plan_npc_anatomy(
             true,
             body_coverage_for_kind(KIND_BRAS),
             body_coverage_for_kind(KIND_PANTS),
             &[],
             &pool,
-            &mut rng,
             |_| true,
         );
-        assert_eq!(plan.add_items, alloc::vec![(BASE_FEMALE_NIPPLES, BASE_FEMALE_NIPPLES)]);
+        assert_eq!(plan.add_items.len(), 1);
+        assert!(plan.add_items[0].preferred.is_empty());
+        assert_eq!(plan.add_items[0].fallback, BASE_FEMALE_NIPPLES);
 
         // 3. Female dress stripped with no underwear -> exposes BOTH chest & lower atomically!
         let plan = plan_npc_anatomy(
@@ -1923,16 +1897,11 @@ mod tests {
             BodyCoverage::default(),
             &[],
             &pool,
-            &mut rng,
             |_| true,
         );
-        assert_eq!(
-            plan.add_items,
-            alloc::vec![
-                (BASE_FEMALE_NIPPLES, BASE_FEMALE_NIPPLES),
-                (BASE_FEMALE_GENITALS, BASE_FEMALE_GENITALS),
-            ]
-        );
+        assert_eq!(plan.add_items.len(), 2);
+        assert_eq!(plan.add_items[0].fallback, BASE_FEMALE_NIPPLES);
+        assert_eq!(plan.add_items[1].fallback, BASE_FEMALE_GENITALS);
 
         // 4. Male pants stripped with no underwear -> attaches verified male penis;
         //    male shirt stripped -> no male nipples added (male bodyuppers already has them).
@@ -1942,17 +1911,16 @@ mod tests {
             BodyCoverage::default(),
             &[],
             &pool,
-            &mut rng,
             |_| true,
         );
-        assert_eq!(plan.add_items, alloc::vec![(BASE_MALE_GENITALS, BASE_MALE_GENITALS)]);
+        assert_eq!(plan.add_items.len(), 1);
+        assert_eq!(plan.add_items[0].fallback, BASE_MALE_GENITALS);
         let plan = plan_npc_anatomy(
             false,
             body_coverage_for_kind(KIND_SHIRTS),
             BodyCoverage::default(),
             &[],
             &pool,
-            &mut rng,
             |_| true,
         );
         assert!(plan.is_empty());
@@ -1965,7 +1933,6 @@ mod tests {
             BodyCoverage::default(),
             &[hidden_gen],
             &pool,
-            &mut rng,
             |_| true,
         );
         assert_eq!(plan.unhide_hashes, alloc::vec![BASE_FEMALE_GENITALS.hash]);
@@ -1978,14 +1945,12 @@ mod tests {
             BodyCoverage::default(),
             &[BASE_FEMALE_GENITALS],
             &pool,
-            &mut rng,
             |_| true,
         );
         assert!(plan.is_empty());
 
-        // 7. `BY_LOWER` skin-tone match: deep-brown fr1 bodylower (`0x19C2_5032`) with published
-        //    set groups picks exact skin-matched nipples (`0x42D6_759A`) + vulva (`0xCDA1_A082`),
-        //    each paired with its guaranteed resident base fallback!
+        // 7. Deep-brown fr1 bodylower (`0x19C2_5032`): requests proven 4-tone pack `0x90E5_D421`
+        //    and selects DeepBrown nipples (`0x42D6_759A`, areola `0xB3AC_D627`) + vulva (`0xCDA1_A082`)!
         let dark_lower = Item { hash: 0x19C2_5032, variant: USUAL_VARIANT };
         let mut queried_groups = Vec::new();
         let plan = plan_npc_anatomy(
@@ -1994,57 +1959,48 @@ mod tests {
             BodyCoverage::default(),
             &[dark_lower],
             &pool,
-            &mut rng,
             |g| {
                 queried_groups.push(g);
                 true
             },
         );
-        assert_eq!(queried_groups, alloc::vec![0x90E5_D421, 0x972A_6409]);
-        assert_eq!(
-            plan.add_items,
-            alloc::vec![
-                (Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }, BASE_FEMALE_NIPPLES),
-                (Item { hash: 0xCDA1_A082, variant: USUAL_VARIANT }, BASE_FEMALE_GENITALS),
-            ]
-        );
+        assert_eq!(queried_groups, alloc::vec![GROUP_FEMALE_4TONE, GROUP_FEMALE_4TONE]);
+        assert_eq!(plan.detected_tone, Some(("DeepBrown", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred, alloc::vec![Item { hash: 0x42D6_759A, variant: USUAL_VARIANT }]);
+        assert_eq!(plan.add_items[0].fallback, BASE_FEMALE_NIPPLES);
+        assert!(plan.add_items[0].attach_areola);
+        assert_eq!(areola_for_nipples(0x42D6_759A), Some(0xB3AC_D627));
+        assert_eq!(plan.add_items[1].preferred, alloc::vec![Item { hash: 0xCDA1_A082, variant: USUAL_VARIANT }]);
+        assert_eq!(plan.add_items[1].fallback, BASE_FEMALE_GENITALS);
 
-        // 8. When a set group is NOT yet published, `plan_npc_anatomy` requests it in background
-        //    and immediately falls back to guaranteed resident pieces with zero stall!
-        let mr1_lower = Item { hash: 0x952F_57C7, variant: USUAL_VARIANT };
+        // 8. Even when `request_group` returns `false` (still streaming), `plan_npc_anatomy` STILL
+        //    emits the exact skin-matched candidates first (so `outfit.add` succeeds immediately if
+        //    RAGE9 has the piece, or falls back cleanly to `fallback` and triggers deferred upgrade!).
+        let mr1_dark = Item { hash: 0xB54C_5B99, variant: USUAL_VARIANT };
         let mut req_mr1 = Vec::new();
         let plan = plan_npc_anatomy(
             false,
             body_coverage_for_kind(KIND_PANTS),
             BodyCoverage::default(),
-            &[mr1_lower],
+            &[mr1_dark],
             &pool,
-            &mut rng,
             |g| {
                 req_mr1.push(g);
                 false
             },
         );
-        assert_eq!(req_mr1, alloc::vec![0x3333_5AD2]);
-        assert_eq!(plan.add_items, alloc::vec![(BASE_MALE_GENITALS, BASE_MALE_GENITALS)]);
-
-        // 9. When the `mr1` set group IS published, picks exact skin-matched male piece (`0xF0B4_20A0`)
-        //    paired with `BASE_MALE_GENITALS` fallback.
-        let plan = plan_npc_anatomy(
-            false,
-            body_coverage_for_kind(KIND_PANTS),
-            BodyCoverage::default(),
-            &[mr1_lower],
-            &pool,
-            &mut rng,
-            |_| true,
-        );
+        assert_eq!(req_mr1, alloc::vec![GROUP_MALE_4TONE, GROUP_MALE_ALT]);
+        assert_eq!(plan.detected_tone, Some(("MaleDeepBrown", ToneSource::BodyLower)));
         assert_eq!(
-            plan.add_items,
-            alloc::vec![(Item { hash: 0xF0B4_20A0, variant: USUAL_VARIANT }, BASE_MALE_GENITALS)]
+            plan.add_items[0].preferred,
+            alloc::vec![
+                Item { hash: 0x557E_EA34, variant: USUAL_VARIANT },
+                Item { hash: 0x557E_EA34, variant: MALE_PENIS_ALT_VARIANT },
+            ]
         );
+        assert_eq!(plan.add_items[0].fallback, BASE_MALE_GENITALS);
 
-        // 10. `coverage_of` still detects remaining underwear even when excluded from stripping.
+        // 9. `coverage_of` still detects remaining underwear even when excluded from stripping.
         let mut idx = ClothingIndex::default();
         idx.slots.insert(
             0x3333_0001,
@@ -2056,5 +2012,115 @@ mod tests {
         idx.protected_hashes.insert(0x3333_0001);
         assert_eq!(idx.slot_of(0x3333_0001, &BTreeSet::new()), None);
         assert_eq!(idx.coverage_of(0x3333_0001), BodyCoverage { chest: false, lower: true });
+    }
+
+    #[test]
+    fn unified_skin_tone_matches_all_female_and_male_tiers_via_lower_upper_and_head() {
+        let pool = AnatomicalPool::with_guaranteed_defaults();
+
+        // A. Female via `bodyuppers` ONLY (no `bodylowers` in list): Fair/Asian `0x0001_DC74`!
+        let fair_upper = Item { hash: 0x0001_DC74, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(
+            true,
+            body_coverage_for_kind(KIND_DRESS),
+            BodyCoverage::default(),
+            &[fair_upper],
+            &pool,
+            |_| true,
+        );
+        assert_eq!(plan.detected_tone, Some(("FairAsian", ToneSource::BodyUpper)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0x1E03_60B1);
+        assert_eq!(plan.add_items[1].preferred[0].hash, 0xF4E0_C036);
+        assert_eq!(areola_for_nipples(0x1E03_60B1), Some(0x7998_A2D4));
+
+        // B. Female via `head` ONLY (e.g. street NPC wearing unlisted body parts): DeepBrown head `0x0067_924A`!
+        let dark_head = Item { hash: 0x0067_924A, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(
+            true,
+            body_coverage_for_kind(KIND_BRAS),
+            BodyCoverage::default(),
+            &[dark_head],
+            &pool,
+            |_| true,
+        );
+        assert_eq!(plan.detected_tone, Some(("DeepBrown", ToneSource::Head)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0x42D6_759A);
+        assert_eq!(areola_for_nipples(0x42D6_759A), Some(0xB3AC_D627));
+
+        // C. Female Light/Caucasian (`0x0855_75A3`) -> `0x768F_20FB` + `0x5B0D_65BE` + `0x1EE1_EFB2` (alt `0x2DD2_4E78`),
+        //    all owned by `0x90E5_D421`!
+        let light_lower = Item { hash: 0x0855_75A3, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(
+            true,
+            body_coverage_for_kind(KIND_DRESS),
+            BodyCoverage::default(),
+            &[light_lower],
+            &pool,
+            |_| true,
+        );
+        assert_eq!(plan.detected_tone, Some(("LightCaucasian", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0x768F_20FB);
+        assert_eq!(areola_for_nipples(0x768F_20FB), Some(0x5B0D_65BE));
+        assert_eq!(plan.add_items[1].preferred[0].hash, 0x1EE1_EFB2);
+        assert_eq!(plan.add_items[1].preferred[1].hash, 0x2DD2_4E78);
+
+        // D. Female Olive/Latina (`0x0182_B7AA`) -> `0xC132_81A0` + `0x7998_A2D4` + `0x2B55_A578`!
+        let olive_lower = Item { hash: 0x0182_B7AA, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(
+            true,
+            body_coverage_for_kind(KIND_DRESS),
+            BodyCoverage::default(),
+            &[olive_lower],
+            &pool,
+            |_| true,
+        );
+        assert_eq!(plan.detected_tone, Some(("OliveLatina", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0xC132_81A0);
+        assert_eq!(plan.add_items[1].preferred[0].hash, 0x2B55_A578);
+
+        // E. Female Pale/Vicki (`0x322B_75C7`) -> primary Vicki `0xC4F3_ABEA`/`0x0D0F_4C0D` with
+        //    close-tone secondary LightCaucasian `0x768F_20FB`/`0x1EE1_EFB2` before Lucia base!
+        let pale_lower = Item { hash: 0x322B_75C7, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(
+            true,
+            body_coverage_for_kind(KIND_DRESS),
+            BodyCoverage::default(),
+            &[pale_lower],
+            &pool,
+            |_| true,
+        );
+        assert_eq!(plan.detected_tone, Some(("PaleVicki", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0xC4F3_ABEA);
+        assert_eq!(plan.add_items[0].preferred[1].hash, 0x768F_20FB);
+        assert_eq!(plan.add_items[1].preferred[0].hash, 0x0D0F_4C0D);
+        assert_eq!(plan.add_items[1].preferred[1].hash, 0x1EE1_EFB2);
+
+        // F. Male Tan/Olive (`0x0EAF_AD52`) & Male Light-Med (`0x952F_57C7`) & Male Pale (`0x0254_8130`)
+        let male_tan = Item { hash: 0x0EAF_AD52, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(false, body_coverage_for_kind(KIND_PANTS), BodyCoverage::default(), &[male_tan], &pool, |_| true);
+        assert_eq!(plan.detected_tone, Some(("MaleTanOlive", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0x1D30_F999);
+
+        let male_light = Item { hash: 0x952F_57C7, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(false, body_coverage_for_kind(KIND_PANTS), BodyCoverage::default(), &[male_light], &pool, |_| true);
+        assert_eq!(plan.detected_tone, Some(("MaleLightMed", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0xF0B4_20A0);
+
+        let male_pale = Item { hash: 0x0254_8130, variant: USUAL_VARIANT };
+        let plan = plan_npc_anatomy(false, body_coverage_for_kind(KIND_PANTS), BodyCoverage::default(), &[male_pale], &pool, |_| true);
+        assert_eq!(plan.detected_tone, Some(("MalePale", ToneSource::BodyLower)));
+        assert_eq!(plan.add_items[0].preferred[0].hash, 0x0E67_5C06);
+
+        // G. `BARE_LOWER_TAG` classification: all ambient lower tones tagged, Lucia & Jason base untagged!
+        assert!(!is_bare_lower_tagged(BASE_FEMALE_GENITALS.hash));
+        assert!(!is_bare_lower_tagged(BASE_MALE_GENITALS.hash));
+        assert!(is_bare_lower_tagged(0x1EE1_EFB2));
+        assert!(is_bare_lower_tagged(0xCDA1_A082));
+        assert!(is_bare_lower_tagged(0x2B55_A578));
+        assert!(is_bare_lower_tagged(0xF4E0_C036));
+        assert!(is_bare_lower_tagged(0x0E67_5C06));
+        assert!(is_bare_lower_tagged(0xF0B4_20A0));
+        assert!(is_bare_lower_tagged(0x1D30_F999));
+        assert!(is_bare_lower_tagged(0x557E_EA34));
     }
 }
