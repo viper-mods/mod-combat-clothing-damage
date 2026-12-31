@@ -396,6 +396,34 @@ pub fn parse_hex_hash_list(raw: &str) -> BTreeSet<u32> {
     out
 }
 
+/// Preset NPC SFX range values in meters (`0` = Unlimited).
+pub const NPC_SFX_RANGE_PRESETS: [u32; 7] = [10, 15, 20, 25, 30, 50, 0];
+
+/// Cycles `npc_sfx_range_m` through `10 m -> 15 m -> 20 m -> 25 m -> 30 m -> 50 m -> Unlimited -> 10 m`.
+pub fn cycle_npc_sfx_range(cur: u32) -> u32 {
+    if cur == 0 {
+        return NPC_SFX_RANGE_PRESETS[0];
+    }
+    for &p in &NPC_SFX_RANGE_PRESETS {
+        if p == 0 {
+            return 0;
+        }
+        if p > cur {
+            return p;
+        }
+    }
+    0
+}
+
+/// Returns `true` if `dist_m` is within `max_range_m` (`0` = Unlimited).
+#[inline]
+pub fn within_sfx_range(dist_m: f32, max_range_m: u32) -> bool {
+    if dist_m.is_nan() {
+        return false;
+    }
+    max_range_m == 0 || dist_m.max(0.0) <= max_range_m as f32
+}
+
 /// Persisted mod settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -423,7 +451,14 @@ pub struct Config {
     pub min_damage_hp: u32,
     pub notify_damage: bool,
     pub notify_removal: bool,
-    pub play_sfx: bool,
+    /// Independent tear/rip SFX toggle for Jason & Lucia.
+    pub player_play_sfx: bool,
+    /// Independent tear/rip SFX toggle for nearby NPCs.
+    pub npc_play_sfx: bool,
+    /// Max audible range in meters for NPC tear/rip SFX (`0` = Unlimited; default `25 m`).
+    pub npc_sfx_range_m: u32,
+    /// Low-overhead 3D directional stereo panning & inverse-square rolloff for NPC tear SFX.
+    pub npc_sfx_3d: bool,
     pub auto_restore_on_death_reload: bool,
     /// Keeps 1 unobtrusive gender-matched resident anchor on Jason/Lucia when the last
     /// wearable garment is stripped so equipping armor or Hat/Glasses/Mask never triggers
@@ -459,7 +494,10 @@ impl Default for Config {
             min_damage_hp: 3,
             notify_damage: true,
             notify_removal: true,
-            play_sfx: true,
+            player_play_sfx: true,
+            npc_play_sfx: true,
+            npc_sfx_range_m: 25,
+            npc_sfx_3d: true,
             auto_restore_on_death_reload: true,
             anti_reset_anchor: true,
             npc_anatomical_details: false,
@@ -479,7 +517,21 @@ impl Config {
         self.npc_clothing_hp = self.npc_clothing_hp.min(500);
         self.cooldown_ms = self.cooldown_ms.clamp(250, 10_000);
         self.min_damage_hp = self.min_damage_hp.clamp(1, 50);
+        if self.npc_sfx_range_m != 0 {
+            self.npc_sfx_range_m = self.npc_sfx_range_m.clamp(5, 120);
+        }
         self
+    }
+
+    /// Returns `true` if tear/rip SFX should fire for `is_player` at distance `dist_m`.
+    /// When an NPC is outside `npc_sfx_range_m` (`!= 0`), returns `false` immediately.
+    #[inline]
+    pub fn should_play_sfx(&self, is_player: bool, dist_m: f32) -> bool {
+        if is_player {
+            self.player_play_sfx
+        } else {
+            self.npc_play_sfx && within_sfx_range(dist_m, self.npc_sfx_range_m)
+        }
     }
 
     pub const fn clothing_hp(&self, profile: TargetProfile) -> u32 {
@@ -581,7 +633,10 @@ cooldown_ms = {}\n\
 min_damage_hp = {}\n\
 notify_damage = {}\n\
 notify_removal = {}\n\
-play_sfx = {}\n\
+player_play_sfx = {}\n\
+npc_play_sfx = {}\n\
+npc_sfx_range_m = {}\n\
+npc_sfx_3d = {}\n\
 auto_restore_on_death_reload = {}\n\
 anti_reset_anchor = {}\n\
 npc_anatomical_details = {}\n",
@@ -590,7 +645,10 @@ npc_anatomical_details = {}\n",
             self.min_damage_hp,
             self.notify_damage,
             self.notify_removal,
-            self.play_sfx,
+            self.player_play_sfx,
+            self.npc_play_sfx,
+            self.npc_sfx_range_m,
+            self.npc_sfx_3d,
             self.auto_restore_on_death_reload,
             self.anti_reset_anchor,
             self.npc_anatomical_details,
@@ -627,7 +685,7 @@ npc_anatomical_details = {}\n",
             _ => None,
         };
 
-        // Pass 1: legacy shared keys (applied to all three profiles as baseline).
+        // Pass 1: legacy shared keys (applied as baseline before explicit overrides).
         for &(key, val) in &pairs {
             match key {
                 "clothing_hp" => if let Ok(n) = val.parse::<u32>() {
@@ -639,6 +697,10 @@ npc_anatomical_details = {}\n",
                     cfg.jason_slots.underwear = b;
                     cfg.lucia_slots.underwear = b;
                     cfg.npc_slots.underwear = b;
+                },
+                "play_sfx" => if let Some(b) = parse_bool(val) {
+                    cfg.player_play_sfx = b;
+                    cfg.npc_play_sfx = b;
                 },
                 _ => {
                     for slot in ClothingSlot::ALL {
@@ -676,7 +738,10 @@ npc_anatomical_details = {}\n",
                 "min_damage_hp" => if let Ok(n) = val.parse::<u32>() { cfg.min_damage_hp = n; },
                 "notify_damage" => if let Some(b) = parse_bool(val) { cfg.notify_damage = b; },
                 "notify_removal" => if let Some(b) = parse_bool(val) { cfg.notify_removal = b; },
-                "play_sfx" => if let Some(b) = parse_bool(val) { cfg.play_sfx = b; },
+                "player_play_sfx" => if let Some(b) = parse_bool(val) { cfg.player_play_sfx = b; },
+                "npc_play_sfx" => if let Some(b) = parse_bool(val) { cfg.npc_play_sfx = b; },
+                "npc_sfx_range_m" => if let Ok(n) = val.parse::<u32>() { cfg.npc_sfx_range_m = n; },
+                "npc_sfx_3d" => if let Some(b) = parse_bool(val) { cfg.npc_sfx_3d = b; },
                 "auto_restore_on_death_reload" => if let Some(b) = parse_bool(val) { cfg.auto_restore_on_death_reload = b; },
                 "anti_reset_anchor" => if let Some(b) = parse_bool(val) { cfg.anti_reset_anchor = b; },
                 "npc_anatomical_details" => if let Some(b) = parse_bool(val) { cfg.npc_anatomical_details = b; },
@@ -1316,7 +1381,10 @@ mod tests {
             min_damage_hp: 5,
             notify_damage: false,
             notify_removal: true,
-            play_sfx: false,
+            player_play_sfx: true,
+            npc_play_sfx: false,
+            npc_sfx_range_m: 30,
+            npc_sfx_3d: false,
             auto_restore_on_death_reload: false,
             anti_reset_anchor: false,
             npc_anatomical_details: true,
@@ -1330,7 +1398,7 @@ mod tests {
         assert_eq!(parsed, orig);
 
         // Legacy keys migrate cleanly to all three profiles while respecting explicit overrides.
-        let legacy = "[mod]\nclothing_hp = 60\nslot_masks = false\nstrip_underwear = true\nlucia_clothing_hp = 35\njason_slot_masks = true\n";
+        let legacy = "[mod]\nclothing_hp = 60\nslot_masks = false\nstrip_underwear = true\nplay_sfx = false\nlucia_clothing_hp = 35\njason_slot_masks = true\nplayer_play_sfx = true\n";
         let migrated = Config::from_toml(legacy);
         assert_eq!(migrated.jason_clothing_hp, 60);
         assert_eq!(migrated.lucia_clothing_hp, 35);
@@ -1339,6 +1407,46 @@ mod tests {
         assert!(!migrated.lucia_slots.masks);
         assert!(!migrated.npc_slots.masks);
         assert!(migrated.jason_slots.underwear && migrated.lucia_slots.underwear && migrated.npc_slots.underwear);
+        assert!(migrated.player_play_sfx);
+        assert!(!migrated.npc_play_sfx);
+    }
+
+    #[test]
+    fn player_and_npc_sfx_toggles_and_range_culling_are_independent() {
+        let mut cfg = Config::default();
+        assert!(cfg.player_play_sfx);
+        assert!(cfg.npc_play_sfx);
+        assert_eq!(cfg.npc_sfx_range_m, 25);
+        assert!(cfg.npc_sfx_3d);
+
+        // Player ON, NPC OFF -> player plays, NPC suppressed at any distance.
+        cfg.player_play_sfx = true;
+        cfg.npc_play_sfx = false;
+        assert!(cfg.should_play_sfx(true, 0.0));
+        assert!(!cfg.should_play_sfx(false, 2.0));
+
+        // Player OFF, NPC ON -> player suppressed, NPC respects npc_sfx_range_m.
+        cfg.player_play_sfx = false;
+        cfg.npc_play_sfx = true;
+        cfg.npc_sfx_range_m = 20;
+        assert!(!cfg.should_play_sfx(true, 0.0));
+        assert!(cfg.should_play_sfx(false, 19.9));
+        assert!(cfg.should_play_sfx(false, 20.0));
+        assert!(!cfg.should_play_sfx(false, 20.1));
+
+        // Unlimited range (`0`) allows any finite distance.
+        cfg.npc_sfx_range_m = 0;
+        assert!(cfg.should_play_sfx(false, 95.0));
+        assert!(!cfg.should_play_sfx(false, f32::NAN));
+
+        // Range preset cycle order: 10 -> 15 -> 20 -> 25 -> 30 -> 50 -> 0 -> 10.
+        assert_eq!(cycle_npc_sfx_range(10), 15);
+        assert_eq!(cycle_npc_sfx_range(15), 20);
+        assert_eq!(cycle_npc_sfx_range(20), 25);
+        assert_eq!(cycle_npc_sfx_range(25), 30);
+        assert_eq!(cycle_npc_sfx_range(30), 50);
+        assert_eq!(cycle_npc_sfx_range(50), 0);
+        assert_eq!(cycle_npc_sfx_range(0), 10);
     }
 
     #[test]
@@ -1365,13 +1473,18 @@ mod tests {
 
     #[test]
     fn config_clamps_out_of_range_values() {
-        let bad = "[mod]\nchance_bladed = 250\njason_clothing_hp = 9999\nnpc_radius_m = 999\ncooldown_ms = 5\nmin_damage_hp = 0\n";
+        let bad = "[mod]\nchance_bladed = 250\njason_clothing_hp = 9999\nnpc_radius_m = 999\ncooldown_ms = 5\nmin_damage_hp = 0\nnpc_sfx_range_m = 999\n";
         let parsed = Config::from_toml(bad);
         assert_eq!(parsed.chance_bladed, 100);
         assert_eq!(parsed.jason_clothing_hp, 500);
         assert_eq!(parsed.npc_radius_m, 60);
         assert_eq!(parsed.cooldown_ms, 250);
         assert_eq!(parsed.min_damage_hp, 1);
+        assert_eq!(parsed.npc_sfx_range_m, 120);
+
+        // `0` means Unlimited and must NOT be clamped up to 5.
+        let unlim = Config::from_toml("[mod]\nnpc_sfx_range_m = 0\n");
+        assert_eq!(unlim.npc_sfx_range_m, 0);
     }
 
     #[test]

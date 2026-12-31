@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Combat Clothing Damage — Settings</title>
+  <title>Combat Clothing Damage v0.2.1-beta.3 — Settings</title>
   <style>
     :root {
       color-scheme: dark;
@@ -211,8 +211,26 @@
       <input id="notify_removal" type="checkbox" checked />
     </div>
     <div class="row">
-      <label>Tear / Rip SFX <span class="hint">Procedural cloth-rip audio (zero external files).</span></label>
-      <input id="play_sfx" type="checkbox" checked />
+      <label>Player Tear / Rip SFX <span class="hint">Procedural cloth-rip audio on Jason &amp; Lucia hits (zero external files).</span></label>
+      <input id="player_play_sfx" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>NPC Tear / Rip SFX <span class="hint">Play cloth-rip audio when nearby NPC clothing is damaged or torn off.</span></label>
+      <input id="npc_play_sfx" type="checkbox" checked />
+    </div>
+    <div class="row">
+      <label>NPC SFX Range (m) <span class="hint">Max distance for NPC tear SFX (0 = Unlimited; zero audio work beyond range).</span></label>
+      <span class="ctrl">
+        <button class="mini" type="button" onclick="setVal('npc_sfx_range_m', 10)">10m</button>
+        <button class="mini" type="button" onclick="setVal('npc_sfx_range_m', 25)">25m</button>
+        <button class="mini" type="button" onclick="setVal('npc_sfx_range_m', 50)">50m</button>
+        <button class="mini" type="button" onclick="setVal('npc_sfx_range_m', 0)">Unlimited</button>
+        <input id="npc_sfx_range_m" type="number" min="0" max="120" step="5" value="25" />
+      </span>
+    </div>
+    <div class="row">
+      <label>NPC 3D Positional Audio <span class="hint">Camera-relative stereo panning &amp; smooth inverse-square distance rolloff for NPC rips.</span></label>
+      <input id="npc_sfx_3d" type="checkbox" checked />
     </div>
     <div class="row">
       <label>Auto-Restore on Death / Reload <span class="hint">Automatically restore clothing after death/respawn or save reload.</span></label>
@@ -228,7 +246,7 @@
     </div>
   </div>
 
-  <div id="status" class="status">Ready.</div>
+  <div id="status" class="status">Combat Clothing Damage v0.2.1-beta.3 — Ready.</div>
 
   <script>
     const PROFILES = [
@@ -277,13 +295,13 @@
     const BOOLS = [
       'enabled', 'affect_player', 'affect_npcs', 'damaged_before_removal', 'random_order',
       ...SLOT_IDS,
-      'notify_damage', 'notify_removal', 'play_sfx', 'auto_restore_on_death_reload',
-      'anti_reset_anchor', 'npc_anatomical_details'
+      'notify_damage', 'notify_removal', 'player_play_sfx', 'npc_play_sfx', 'npc_sfx_3d',
+      'auto_restore_on_death_reload', 'anti_reset_anchor', 'npc_anatomical_details'
     ];
     const INTS = [
       'npc_radius_m', 'chance_bladed', 'chance_explosion', 'chance_firearm',
       'chance_blunt', 'jason_clothing_hp', 'lucia_clothing_hp', 'npc_clothing_hp',
-      'cooldown_ms', 'min_damage_hp'
+      'cooldown_ms', 'min_damage_hp', 'npc_sfx_range_m'
     ];
     let parsed = { keys: {}, mod: {} };
 
@@ -328,6 +346,11 @@
           document.getElementById(hpKey).value = String(m.clothing_hp);
         }
       }
+      // Backwards-compatible legacy play_sfx fallback for split Player / NPC SFX toggles.
+      if (typeof m.play_sfx === 'boolean') {
+        if (typeof m.player_play_sfx !== 'boolean') document.getElementById('player_play_sfx').checked = m.play_sfx;
+        if (typeof m.npc_play_sfx !== 'boolean') document.getElementById('npc_play_sfx').checked = m.play_sfx;
+      }
       for (const id of BOOLS) {
         if (typeof m[id] === 'boolean') document.getElementById(id).checked = m[id];
       }
@@ -341,6 +364,7 @@
     async function save() {
       const m = Object.assign({}, parsed.mod || {});
       for (const id of BOOLS) m[id] = document.getElementById(id).checked;
+      m.play_sfx = Boolean(m.player_play_sfx || m.npc_play_sfx);
       for (const id of INTS) m[id] = Number(document.getElementById(id).value) || 0;
       m.priority = document.getElementById('priority').value;
       m.excluded_hashes = document.getElementById('excluded_hashes').value.trim();

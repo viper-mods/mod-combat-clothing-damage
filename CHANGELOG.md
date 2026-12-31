@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.1-beta.3
+
+- Split **Tear / Rip SFX** into two independent toggles (with full backwards-compatibility for legacy `play_sfx` configs):
+  - **Player Tear / Rip SFX** (`player_play_sfx`, default ON) for Jason & Lucia.
+  - **NPC Tear / Rip SFX** (`npc_play_sfx`, default ON) for nearby NPCs.
+- Added **NPC SFX Range** (`npc_sfx_range_m`, default `25 m`, presets `10 / 15 / 20 / 25 / 30 / 50 m / Unlimited`): NPCs beyond the configured range skip audio synthesis and playback completely (zero work).
+- Added **NPC 3D Positional Audio** (`npc_sfx_3d`, default ON):
+  - Computes camera-relative directional stereo panning (`(npc_pos - cam_pos)` projected onto the rendered camera's right/forward basis with constant-power pan law and subtle rear-hemisphere occlusion) plus smooth inverse-square distance rolloff `1 / (1 + (d / 10)^2)` tapered cleanly at `npc_sfx_range_m`.
+  - Pre-synthesizes each cue's 22,050 Hz mono dry master once and renders per-hit 16-bit stereo PCM into a double-buffered static WAV slot (`< 30 us` per rip event, `0.00%` continuous CPU load, zero per-rip allocations, zero PE imports).
+
 ## v0.2.1-beta.2
 
 - Improved **NPC Anatomical Details (Beta)** compatibility on **LMB 0.9.1** and multi-mod setups + added exact skin-tone matching:

@@ -40,12 +40,14 @@ use crate::catalog::{
 #[cfg(not(test))]
 use crate::config::classify_weapon_group_hash;
 use crate::config::{
-    apply_hit_damage, classify_hit_multi, classify_weapon_group, effective_chance_pct,
-    needs_anti_reset_anchor, parse_hex_hash_list, select_target_piece, AttackerObservation,
-    AutoRestoreMachine, ClothingSlot, Config, CooldownGate, DamageCategory, HitOutcome,
-    PriorityPreset, RestoreTrigger, Rng, TargetProfile, WornPiece,
+    apply_hit_damage, classify_hit_multi, classify_weapon_group, cycle_npc_sfx_range,
+    effective_chance_pct, needs_anti_reset_anchor, parse_hex_hash_list, select_target_piece,
+    AttackerObservation, AutoRestoreMachine, ClothingSlot, Config, CooldownGate, DamageCategory,
+    HitOutcome, PriorityPreset, RestoreTrigger, Rng, TargetProfile, WornPiece,
 };
-use crate::sfx::{AudioArbiter, PendingRipAudio, RipCue};
+use crate::sfx::{
+    compute_spatial_gains, AudioArbiter, AudioListener, PendingRipAudio, RipCue, SpatialGains,
+};
 
 /// Verified GTA VI protagonist models (Jason & Lucia).
 const MODEL_JASON: Model = Model::from_hash(0xFBF1_DAE4_1545_B75D);
@@ -226,7 +228,11 @@ impl State {
         let _ = s.set("min_damage_hp", self.cfg.min_damage_hp as i64);
         let _ = s.set("notify_damage", self.cfg.notify_damage);
         let _ = s.set("notify_removal", self.cfg.notify_removal);
-        let _ = s.set("play_sfx", self.cfg.play_sfx);
+        let _ = s.set("player_play_sfx", self.cfg.player_play_sfx);
+        let _ = s.set("npc_play_sfx", self.cfg.npc_play_sfx);
+        let _ = s.set("npc_sfx_range_m", self.cfg.npc_sfx_range_m as i64);
+        let _ = s.set("npc_sfx_3d", self.cfg.npc_sfx_3d);
+        let _ = s.set("play_sfx", self.cfg.player_play_sfx || self.cfg.npc_play_sfx);
         let _ = s.set(
             "auto_restore_on_death_reload",
             self.cfg.auto_restore_on_death_reload,
@@ -397,10 +403,33 @@ impl State {
                     }
                 }
 
-                if st.cfg.play_sfx {
-                    if let Some(audio) = pending_audio {
-                        if st.audio_arbiter.accept(now, audio) {
-                            sfx::play_rip_at_distance(audio.cue, audio.dist_m);
+                if let Some(audio) = pending_audio {
+                    if st.audio_arbiter.accept(now, audio) {
+                        let gains = if audio.is_player {
+                            SpatialGains::CENTER_FULL
+                        } else {
+                            let cam = g.rendered_camera();
+                            let listener = if cam.position.is_finite() {
+                                let fwd = viper::camera::direction(cam.rotation);
+                                AudioListener::from_pos_and_forward(cam.position, fwd)
+                            } else {
+                                let fwd = player_ped
+                                    .heading()
+                                    .ok()
+                                    .map(viper_rt::math::forward)
+                                    .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+                                AudioListener::from_pos_and_forward(player_pos, fwd)
+                            };
+                            compute_spatial_gains(
+                                listener,
+                                audio.source_pos,
+                                audio.dist_m,
+                                st.cfg.npc_sfx_range_m,
+                                st.cfg.npc_sfx_3d,
+                            )
+                        };
+                        if gains.audible {
+                            sfx::play_rip_stereo(audio.cue, gains);
                         }
                     }
                 }
@@ -596,12 +625,13 @@ impl State {
                 remaining_hp,
                 max_hp,
             } => {
-                if self.cfg.play_sfx {
+                if self.cfg.should_play_sfx(is_player, dist_to_player) {
                     PendingRipAudio::merge(
                         pending_audio,
                         PendingRipAudio {
                             cue: RipCue::Fray,
                             dist_m: dist_to_player,
+                            source_pos: pos,
                             is_player,
                         },
                     );
@@ -706,12 +736,13 @@ impl State {
                     if let Some(t) = self.tracked.get_mut(&key) {
                         t.stripped_count = t.stripped_count.saturating_add(1);
                     }
-                    if self.cfg.play_sfx {
+                    if self.cfg.should_play_sfx(is_player, dist_to_player) {
                         PendingRipAudio::merge(
                             pending_audio,
                             PendingRipAudio {
                                 cue: RipCue::TearOff,
                                 dist_m: dist_to_player,
+                                source_pos: pos,
                                 is_player,
                             },
                         );
@@ -936,6 +967,14 @@ fn hp_detail(hp: u32) -> String {
     }
 }
 
+fn sfx_range_detail(range_m: u32) -> String {
+    if range_m == 0 {
+        String::from("Unlimited")
+    } else {
+        format!("{range_m} m")
+    }
+}
+
 struct SharedMenu(Rc<RefCell<State>>);
 
 impl SharedMenu {
@@ -979,14 +1018,21 @@ impl SharedMenu {
                 .description("Show notification when clothing is damaged/frayed."),
             Row::toggle("Removal Notifications", c.notify_removal)
                 .description("Show notification when clothing is torn off."),
-            Row::toggle("Tear / Rip SFX", c.play_sfx)
-                .description("Play crisp procedural cloth-rip audio on damage & removal."),
+            Row::toggle("Player Tear / Rip SFX", c.player_play_sfx)
+                .description("Play crisp procedural cloth-rip audio on Jason & Lucia hits."),
+            Row::toggle("NPC Tear / Rip SFX", c.npc_play_sfx)
+                .description("Play cloth-rip audio when nearby NPC clothing is damaged or torn off."),
+            Row::action("NPC SFX Range")
+                .detail(sfx_range_detail(c.npc_sfx_range_m))
+                .description("Max distance for NPC tear SFX (10 / 15 / 20 / 25 / 30 / 50 m / Unlimited)."),
+            Row::toggle("NPC 3D Positional Audio", c.npc_sfx_3d)
+                .description("Camera-relative stereo panning & smooth inverse-square distance rolloff for NPC rips."),
             Row::toggle("Auto-Restore on Death / Reload", c.auto_restore_on_death_reload)
                 .description("Automatically restore clothing after death/respawn or save reload."),
             Row::toggle("Anti-Reset Anchor Protection", c.anti_reset_anchor)
                 .description("Keeps a tiny unobtrusive anchor when bare so armor/hat/mask never resets outfit."),
             Row::toggle("NPC Anatomical Details (Beta)", c.npc_anatomical_details)
-                .description("Opt-in: equips random gender-matched native body details on stripped adult NPCs."),
+                .description("Opt-in: equips skin-tone-matched native body details on stripped adult NPCs."),
             Row::action("Restore Player Outfit")
                 .description("Restore any clothing removed during combat."),
         ]
@@ -1150,10 +1196,12 @@ impl MenuHandler for SharedMenu {
                     11 => st.cfg.damaged_before_removal = on,
                     14 => st.cfg.notify_damage = on,
                     15 => st.cfg.notify_removal = on,
-                    16 => st.cfg.play_sfx = on,
-                    17 => st.cfg.auto_restore_on_death_reload = on,
-                    18 => st.cfg.anti_reset_anchor = on,
-                    19 => st.cfg.npc_anatomical_details = on,
+                    16 => st.cfg.player_play_sfx = on,
+                    17 => st.cfg.npc_play_sfx = on,
+                    19 => st.cfg.npc_sfx_3d = on,
+                    20 => st.cfg.auto_restore_on_death_reload = on,
+                    21 => st.cfg.anti_reset_anchor = on,
+                    22 => st.cfg.npc_anatomical_details = on,
                     _ => return Ok(()),
                 }
                 st.save_config(g);
@@ -1219,7 +1267,17 @@ impl MenuHandler for SharedMenu {
                         p.set_rows(self.main_rows());
                     }
                 }
-                20 => {
+                18 => {
+                    {
+                        let mut st = self.0.borrow_mut();
+                        st.cfg.npc_sfx_range_m = cycle_npc_sfx_range(st.cfg.npc_sfx_range_m);
+                        st.save_config(g);
+                    }
+                    if let Some(p) = menu.page_mut() {
+                        p.set_rows(self.main_rows());
+                    }
+                }
+                23 => {
                     State::restore_player_outfit(&self.0, g, false)?;
                 }
                 _ => {}
@@ -1378,7 +1436,15 @@ fn load_config(m: &mut Mod) -> Config {
     if let Some(n) = m.setting_u64("min_damage_hp") { cfg.min_damage_hp = n as u32; }
     if let Some(b) = m.setting_bool("notify_damage") { cfg.notify_damage = b; }
     if let Some(b) = m.setting_bool("notify_removal") { cfg.notify_removal = b; }
-    if let Some(b) = m.setting_bool("play_sfx") { cfg.play_sfx = b; }
+    // Legacy shared `play_sfx` fallback, then independent Player / NPC overrides.
+    if let Some(b) = m.setting_bool("play_sfx") {
+        cfg.player_play_sfx = b;
+        cfg.npc_play_sfx = b;
+    }
+    if let Some(b) = m.setting_bool("player_play_sfx") { cfg.player_play_sfx = b; }
+    if let Some(b) = m.setting_bool("npc_play_sfx") { cfg.npc_play_sfx = b; }
+    if let Some(n) = m.setting_u64("npc_sfx_range_m") { cfg.npc_sfx_range_m = n as u32; }
+    if let Some(b) = m.setting_bool("npc_sfx_3d") { cfg.npc_sfx_3d = b; }
     if let Some(b) = m.setting_bool("auto_restore_on_death_reload") {
         cfg.auto_restore_on_death_reload = b;
     }
